@@ -1,0 +1,426 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Search, Plus, Minus, X, ArrowUpDown } from 'lucide-react';
+import {
+  Category,
+  Product,
+  formatPrice,
+  formatQuantity,
+  getMinOrder,
+  getProductDisplayPrice,
+  getProductStep,
+  normalizeSearchText,
+} from '../types/store';
+import { ResilientImage } from './ResilientImage';
+
+interface CatalogSectionProps {
+  categories: Category[];
+  products: Product[];
+  activeCategory: string;
+  compactTop?: boolean;
+  onChangeCategory: (categoryId: string) => void;
+  onSelectProduct: (product: Product) => void;
+  onQuickAdd: (product: Product) => void;
+  onUpdateQuantity: (cartKey: string, delta: number) => void;
+  getProductQuantity: (productId: string) => number;
+}
+
+type SortOrder = 'random' | 'popular' | 'price-asc' | 'price-desc';
+const PAGE_SIZE = 24;
+
+function getSeededProductRank(id: string, seed: number): number {
+  let hash = (seed ^ 0x811c9dc5) >>> 0;
+  for (let i = 0; i < id.length; i++) {
+    hash ^= id.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  hash ^= hash >>> 16;
+  hash = Math.imul(hash, 0x85ebca6b) >>> 0;
+  hash ^= hash >>> 13;
+  return hash >>> 0;
+}
+
+export function CatalogSection({
+  categories,
+  products,
+  activeCategory,
+  compactTop = false,
+  onChangeCategory,
+  onSelectProduct,
+  onQuickAdd,
+  onUpdateQuantity,
+  getProductQuantity,
+}: CatalogSectionProps) {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeSubcategory, setActiveSubcategory] = useState<string>('all');
+  const [sortOrder, setSortOrder] = useState<SortOrder>('random');
+  const [visitSeed] = useState<number>(() => Math.floor(Math.random() * 0xffffffff));
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+
+  // Only display active storefront items (inactive/zero-price items remain editable in Admin)
+  const storefrontProducts = useMemo(
+    () => products.filter((p) => p.inStock && p.price > 0),
+    [products],
+  );
+
+  // Subcategories available inside current category
+  const availableSubcategories = useMemo(() => {
+    if (activeCategory === 'all') return [];
+    const subs = new Set<string>();
+    for (const p of storefrontProducts) {
+      if (p.categoryId === activeCategory && p.subcategory) {
+        subs.add(p.subcategory);
+      }
+    }
+    return Array.from(subs);
+  }, [storefrontProducts, activeCategory]);
+
+  useEffect(() => {
+    setActiveSubcategory('all');
+    setVisibleCount(PAGE_SIZE);
+  }, [activeCategory]);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [activeSubcategory, searchQuery, sortOrder]);
+
+  const filteredProducts = useMemo(() => {
+    const query = normalizeSearchText(searchQuery);
+
+    const list = storefrontProducts.filter((product) => {
+      const matchesCategory =
+        activeCategory === 'all' || product.categoryId === activeCategory;
+      const matchesSub =
+        activeSubcategory === 'all' || product.subcategory === activeSubcategory;
+      const matchesQuery =
+        !query ||
+        normalizeSearchText(product.name).includes(query) ||
+        normalizeSearchText(product.categoryName).includes(query) ||
+        (product.subcategory && normalizeSearchText(product.subcategory).includes(query)) ||
+        normalizeSearchText(product.description).includes(query);
+      return matchesCategory && matchesSub && matchesQuery;
+    });
+
+    return [...list].sort((a, b) => {
+      if (sortOrder === 'price-asc') {
+        return getProductDisplayPrice(a) - getProductDisplayPrice(b);
+      }
+      if (sortOrder === 'price-desc') {
+        return getProductDisplayPrice(b) - getProductDisplayPrice(a);
+      }
+      if (sortOrder === 'popular') {
+        return b.popularScore - a.popularScore;
+      }
+      return getSeededProductRank(a.id, visitSeed) - getSeededProductRank(b.id, visitSeed);
+    });
+  }, [storefrontProducts, activeCategory, activeSubcategory, searchQuery, sortOrder, visitSeed]);
+
+  const visibleProducts = filteredProducts.slice(0, visibleCount);
+  const hasMore = visibleCount < filteredProducts.length;
+
+  return (
+    <section
+      id="catalog"
+      className={`${compactTop ? 'pt-6 pb-14 lg:pt-10 lg:pb-20' : 'py-14 lg:py-20'} bg-[#111212] text-white overflow-x-clip`}
+    >
+      <div className="max-w-[1200px] mx-auto px-4 sm:px-6 lg:px-8">
+        {/* Header & Search */}
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-8">
+          <div>
+            <h2 className="font-display text-3xl sm:text-4xl font-semibold text-white tracking-tight">
+              Каталог продуктов
+            </h2>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+            <div className="relative flex-1 sm:w-72">
+              <Search
+                className="w-4 h-4 text-white/50 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                strokeWidth={1.75}
+              />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Поиск по каталогу..."
+                aria-label="Поиск по каталогу"
+                className="w-full h-11 pl-10 pr-9 rounded-lg border border-white/15 bg-[#171918] text-sm text-white placeholder:text-white/45 focus:outline-none focus:ring-2 focus:ring-[#FACC15] focus:border-transparent"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Очистить поиск"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-white/50 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            <div className="relative">
+              <ArrowUpDown
+                className="w-4 h-4 text-white/50 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                strokeWidth={1.75}
+              />
+              <select
+                value={sortOrder}
+                onChange={(e) => setSortOrder(e.target.value as SortOrder)}
+                aria-label="Сортировка товаров"
+                className="h-11 pl-10 pr-8 rounded-lg border border-white/15 bg-[#171918] text-sm font-medium text-white focus:outline-none focus:ring-2 focus:ring-[#FACC15] cursor-pointer"
+              >
+                <option value="random">Вперемешку (новые каждый раз)</option>
+                <option value="popular">По популярности</option>
+                <option value="price-asc">Сначала дешевле</option>
+                <option value="price-desc">Сначала дороже</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {/* Sticky Category Tabs so user can quickly switch categories while scrolling */}
+        <div className="sticky top-[81px] md:top-[53px] z-30 bg-[#111212]/95 backdrop-blur-md -mx-4 px-4 sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8 py-3 mb-5 border-y border-white/10">
+          <div
+            role="tablist"
+            aria-label="Категории товаров"
+            className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+          >
+            <button
+              role="tab"
+              type="button"
+              aria-selected={activeCategory === 'all'}
+              onClick={() => {
+                onChangeCategory('all');
+                document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' });
+              }}
+              className={`px-3.5 py-2 min-h-[40px] text-sm font-medium rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                activeCategory === 'all'
+                  ? 'bg-[#FACC15] text-[#0C0D0D] font-semibold'
+                  : 'text-white/75 hover:text-white hover:bg-[#171918]'
+              }`}
+            >
+              Все товары
+            </button>
+
+            {categories.map((category) => {
+              const isActive = activeCategory === category.id;
+              return (
+                <button
+                  key={category.id}
+                  role="tab"
+                  type="button"
+                  aria-selected={isActive}
+                  onClick={() => {
+                    onChangeCategory(category.id);
+                    document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' });
+                  }}
+                  className={`px-3.5 py-2 min-h-[40px] text-sm font-medium rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                    isActive
+                      ? 'bg-[#FACC15] text-[#0C0D0D] font-semibold'
+                      : 'text-white/75 hover:text-white hover:bg-[#171918]'
+                  }`}
+                >
+                  {category.name}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Optional Subcategory Filter Row */}
+          {availableSubcategories.length > 0 && (
+            <div className="flex items-center gap-2 overflow-x-auto sm:flex-wrap pt-2.5 mt-2.5 border-t border-white/10 pb-0.5">
+              <button
+                type="button"
+                onClick={() => setActiveSubcategory('all')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeSubcategory === 'all'
+                    ? 'bg-[#FACC15] text-[#0C0D0D] font-semibold'
+                    : 'bg-[#171918] border border-white/10 text-white/75 hover:text-white'
+                }`}
+              >
+                Все подкатегории
+              </button>
+              {availableSubcategories.map((sub) => (
+                <button
+                  key={sub}
+                  type="button"
+                  onClick={() => setActiveSubcategory(sub)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    activeSubcategory === sub
+                      ? 'bg-[#FACC15] text-[#0C0D0D] font-semibold'
+                      : 'bg-[#171918] border border-white/10 text-white/75 hover:text-white'
+                  }`}
+                >
+                  {sub}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Product Grid */}
+        {visibleProducts.length === 0 ? (
+          <div className="bg-[#171918] border border-white/10 rounded-xl py-16 px-6 text-center mt-4">
+            <p className="text-base font-medium text-white">
+              По запросу «{searchQuery}» ничего не найдено
+            </p>
+            <p className="text-sm text-white/65 mt-1 mb-5">
+              Попробуйте изменить формулировку или сбросить фильтр категорий
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setActiveSubcategory('all');
+                onChangeCategory('all');
+              }}
+              className="px-4 py-2.5 min-h-[40px] rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] transition-colors cursor-pointer"
+            >
+              Показать весь каталог
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 lg:gap-8 mt-6">
+              {visibleProducts.map((product) => {
+                const qtyInCart = getProductQuantity(product.id);
+                const step = getProductStep(product);
+                const hasVariants = Boolean(product.variants && product.variants.length > 0);
+                const displayPrice = getProductDisplayPrice(product);
+                const hasVariedPrices =
+                  hasVariants &&
+                  new Set(product.variants!.map((v) => v.price)).size > 1;
+
+                return (
+                  <article
+                    key={product.id}
+                    className="group bg-[#171918] border border-white/10 rounded-xl overflow-hidden flex flex-col transition-all duration-200 hover:-translate-y-0.5 hover:border-[#FACC15]/50"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectProduct(product)}
+                      className="relative aspect-[4/3] w-full bg-[#0C0D0D] overflow-hidden text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#FACC15]"
+                    >
+                      <ResilientImage
+                        src={product.image}
+                        alt={product.name}
+                        fallbackLabel={product.name}
+                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                      />
+                    </button>
+
+                    <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                      <div>
+                        <div className="flex items-center justify-between gap-2 text-xs text-white/55 mb-1.5">
+                          <span className="truncate">
+                            {product.subcategory || product.categoryName}{' '}
+                            <span aria-hidden="true">·</span> шаг{' '}
+                            {formatQuantity(step, product.unit)}
+                          </span>
+                          {product.tag && (
+                            <span className="text-[#FACC15] font-semibold whitespace-nowrap shrink-0">
+                              {product.tag}
+                            </span>
+                          )}
+                        </div>
+
+                        <h3 className="text-base font-semibold text-white leading-snug">
+                          <button
+                            type="button"
+                            onClick={() => onSelectProduct(product)}
+                            className="text-left hover:text-[#FACC15] transition-colors cursor-pointer"
+                          >
+                            {product.name}
+                          </button>
+                        </h3>
+
+                        {product.description && (
+                          <p className="text-xs text-white/65 mt-1.5 line-clamp-2 leading-relaxed">
+                            {product.description}
+                          </p>
+                        )}
+
+                        {hasVariants && (
+                          <div className="mt-2.5 flex flex-wrap gap-1.5">
+                            {product.variants!.map((v) => (
+                              <span
+                                key={v.id}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0C0D0D] border border-white/10 text-[11px] text-white/85 tabular-nums"
+                              >
+                                <span className="text-white/60">{v.label}:</span>
+                                <span className="font-semibold text-[#FACC15]">
+                                  {formatPrice(v.price)}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="pt-3 border-t border-white/10 flex items-center justify-between gap-3">
+                        <div>
+                          <div className="text-base font-semibold text-[#FACC15] tabular-nums">
+                            {hasVariedPrices ? `от ${formatPrice(displayPrice)}` : formatPrice(displayPrice)}
+                          </div>
+                          <div className="text-xs text-white/55">за {product.unit}</div>
+                        </div>
+
+                        {qtyInCart > 0 && !hasVariants ? (
+                          <div className="inline-flex items-center border border-[#FACC15]/40 rounded-lg bg-[#0C0D0D]">
+                            <button
+                              type="button"
+                              onClick={() => onUpdateQuantity(product.id, -step)}
+                              aria-label={`Уменьшить количество: ${product.name}`}
+                              className="w-10 h-10 flex items-center justify-center text-white hover:text-[#FACC15] rounded-l-lg transition-colors cursor-pointer"
+                            >
+                              <Minus className="w-4 h-4" />
+                            </button>
+                            <span className="min-w-[52px] px-1 text-center text-xs font-semibold tabular-nums text-white">
+                              {formatQuantity(qtyInCart, product.unit)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onUpdateQuantity(product.id, step)}
+                              aria-label={`Увеличить количество: ${product.name}`}
+                              className="w-10 h-10 flex items-center justify-center text-white hover:text-[#FACC15] rounded-r-lg transition-colors cursor-pointer"
+                            >
+                              <Plus className="w-4 h-4" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onQuickAdd(product)}
+                            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[40px] rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] active:scale-[0.98] transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Plus className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                            <span>
+                              {qtyInCart > 0
+                                ? `В корзине ${formatQuantity(qtyInCart, product.unit)}`
+                                : 'В корзину'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+
+            {hasMore && (
+              <div className="mt-10 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
+                  className="px-6 py-3 min-h-[44px] rounded-lg border border-white/15 bg-[#171918] text-sm font-medium text-white hover:border-[#FACC15] hover:text-[#FACC15] transition-colors cursor-pointer"
+                >
+                  Показать ещё
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}

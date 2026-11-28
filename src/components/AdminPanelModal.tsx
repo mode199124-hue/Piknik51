@@ -1,0 +1,2543 @@
+import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  X,
+  Plus,
+  Pencil,
+  Trash2,
+  Upload,
+  Search,
+  Package,
+  FolderOpen,
+  ClipboardList,
+  Check,
+  Lock,
+  LogOut,
+  Eye,
+  EyeOff,
+  BarChart3,
+  Calendar,
+  RefreshCw,
+  Megaphone,
+  Copy,
+  Send,
+} from 'lucide-react';
+import {
+  Category,
+  DEFAULT_STORE_SETTINGS,
+  Order,
+  Product,
+  ProductVariant,
+  StoreSettings,
+  formatPrice,
+  formatQuantity,
+  normalizeSearchText,
+} from '../types/store';
+import { ResilientImage } from './ResilientImage';
+
+interface AdminPanelModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  categories: Category[];
+  products: Product[];
+  orders: Order[];
+  settings?: StoreSettings;
+  adminToken?: string | null;
+  onAdminTokenChange?: (token: string | null) => void;
+  onRefreshStore: () => Promise<void>;
+  onRefreshOrders: (tokenOverride?: string | null) => Promise<void>;
+}
+
+type AdminTab = 'products' | 'categories' | 'orders' | 'stats' | 'settings';
+type StatsPreset = 'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom';
+
+function toLocalDateStr(d: Date): string {
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function getPresetRange(preset: Exclude<StatsPreset, 'custom'>): { from: string; to: string } {
+  const now = new Date();
+  const today = toLocalDateStr(now);
+  if (preset === 'today') {
+    return { from: today, to: today };
+  }
+  if (preset === 'yesterday') {
+    const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const yStr = toLocalDateStr(y);
+    return { from: yStr, to: yStr };
+  }
+  if (preset === 'week') {
+    const w = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+    return { from: toLocalDateStr(w), to: today };
+  }
+  if (preset === 'month') {
+    const m = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29);
+    return { from: toLocalDateStr(m), to: today };
+  }
+  return { from: '', to: '' };
+}
+
+const ORDER_STATUSES: Order['status'][] = [
+  'Новый',
+  'Принят',
+  'В сборке',
+  'В доставке',
+  'Доставляется',
+  'Выполнен',
+  'Отменён',
+];
+
+async function uploadImageFile(file: File, adminToken?: string | null): Promise<string> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
+    reader.readAsDataURL(file);
+  });
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (adminToken) {
+    headers.Authorization = `Bearer ${adminToken}`;
+  }
+
+  const res = await fetch('/api/upload', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ filename: file.name, dataUrl }),
+  });
+
+  if (!res.ok) {
+    const err = (await res.json()) as { error?: string };
+    throw new Error(err.error || 'Ошибка загрузки изображения');
+  }
+  const data = (await res.json()) as { url: string };
+  return data.url;
+}
+
+export function AdminPanelModal({
+  isOpen,
+  onClose,
+  categories,
+  products,
+  orders,
+  settings = DEFAULT_STORE_SETTINGS,
+  adminToken,
+  onAdminTokenChange,
+  onRefreshStore,
+  onRefreshOrders,
+}: AdminPanelModalProps) {
+  const adminTokenRef = useRef<string | null | undefined>(adminToken);
+  adminTokenRef.current = adminToken;
+  const [refreshingOrders, setRefreshingOrders] = useState(false);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [passwordConfigured, setPasswordConfigured] = useState(true);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [passwordConfirm, setPasswordConfirm] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  const [tab, setTab] = useState<AdminTab>('products');
+  const [search, setSearch] = useState('');
+  const [orderSearch, setOrderSearch] = useState('');
+  const [catFilter, setCatFilter] = useState('all');
+  const [statusMessage, setStatusMessage] = useState('');
+  const [errorMessage, setErrorMessage] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  // Product editor state
+  const [editingProduct, setEditingProduct] = useState<Partial<Product> | null>(null);
+  const [isNewProduct, setIsNewProduct] = useState(false);
+
+  // Fast inline price / variant price drafts in the products table
+  const [inlinePrices, setInlinePrices] = useState<Record<string, string>>({});
+  const [inlineVariantPrices, setInlineVariantPrices] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const [savingInlineId, setSavingInlineId] = useState<string | null>(null);
+
+  // Category editor state
+  const [editingCategory, setEditingCategory] = useState<Partial<Category> | null>(null);
+  const [isNewCategory, setIsNewCategory] = useState(false);
+
+  // Order total edit state (for weighted products)
+  const [editingOrderTotalId, setEditingOrderTotalId] = useState<string | null>(null);
+  const [orderTotalInput, setOrderTotalInput] = useState<string>('');
+
+  // Statistics date filter state (defaults to all time so orders are immediately visible)
+  const [statsPreset, setStatsPreset] = useState<StatsPreset>('all');
+  const [statsFrom, setStatsFrom] = useState<string>('');
+  const [statsTo, setStatsTo] = useState<string>('');
+
+  // Store settings draft (announcement banner)
+  const [settingsDraft, setSettingsDraft] = useState<StoreSettings>(settings);
+  useEffect(() => {
+    setSettingsDraft(settings);
+  }, [settings]);
+
+  const applyStatsPreset = (preset: Exclude<StatsPreset, 'custom'>) => {
+    setStatsPreset(preset);
+    const range = getPresetRange(preset);
+    setStatsFrom(range.from);
+    setStatsTo(range.to);
+  };
+
+  const statsFilteredOrders = useMemo(() => {
+    return orders.filter((order) => {
+      const d = new Date(order.createdAt);
+      if (Number.isNaN(d.getTime())) return true;
+      const orderDay = toLocalDateStr(d);
+      if (statsFrom && orderDay < statsFrom) return false;
+      if (statsTo && orderDay > statsTo) return false;
+      return true;
+    });
+  }, [orders, statsFrom, statsTo]);
+
+  const orderStats = useMemo(() => {
+    const totalCount = statsFilteredOrders.length;
+    const cancelledOrders = statsFilteredOrders.filter((o) => o.status === 'Отменён');
+    const validOrders = statsFilteredOrders.filter((o) => o.status !== 'Отменён');
+    const doneCount = statsFilteredOrders.filter((o) => o.status === 'Выполнен').length;
+    const activeCount = validOrders.length - doneCount;
+    const totalRevenue = validOrders.reduce((sum, o) => sum + o.total, 0);
+    const averageCheck =
+      validOrders.length > 0 ? Math.round(totalRevenue / validOrders.length) : 0;
+
+    return {
+      totalCount,
+      validCount: validOrders.length,
+      doneCount,
+      activeCount,
+      cancelledCount: cancelledOrders.length,
+      totalRevenue,
+      averageCheck,
+    };
+  }, [statsFilteredOrders]);
+
+  // Check admin session status whenever modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    setAuthLoading(true);
+    setAuthError('');
+
+    const currentToken = adminTokenRef.current;
+    fetch('/api/admin/status', {
+      credentials: 'include',
+      headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : undefined,
+    })
+      .then((res) => res.json())
+      .then((data: { authenticated?: boolean; passwordConfigured?: boolean }) => {
+        if (!active) return;
+        const isAuthed = Boolean(data.authenticated);
+        setAuthenticated(isAuthed);
+        setPasswordConfigured(data.passwordConfigured !== false);
+        if (isAuthed) {
+          void onRefreshOrders(adminTokenRef.current);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setAuthenticated(false);
+      })
+      .finally(() => {
+        if (active) setAuthLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [isOpen, onRefreshOrders]);
+
+  // Keep orders and statistics up to date when viewing Orders or Stats tabs
+  useEffect(() => {
+    if (!isOpen || !authenticated) return;
+    if (tab !== 'orders' && tab !== 'stats') return;
+    void onRefreshOrders(adminTokenRef.current);
+    const timer = window.setInterval(() => {
+      void onRefreshOrders(adminTokenRef.current);
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [isOpen, authenticated, tab, onRefreshOrders]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (editingProduct) setEditingProduct(null);
+        else if (editingCategory) setEditingCategory(null);
+        else onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [isOpen, editingProduct, editingCategory, onClose]);
+
+  const filteredProducts = useMemo(() => {
+    const q = normalizeSearchText(search);
+    return products.filter((p) => {
+      const catOk = catFilter === 'all' || p.categoryId === catFilter;
+      const qOk =
+        !q ||
+        normalizeSearchText(p.name).includes(q) ||
+        normalizeSearchText(p.categoryName).includes(q) ||
+        (p.subcategory && normalizeSearchText(p.subcategory).includes(q));
+      return catOk && qOk;
+    });
+  }, [products, search, catFilter]);
+
+  if (!isOpen) return null;
+
+  const notify = (msg: string) => {
+    setErrorMessage('');
+    setStatusMessage(msg);
+    window.setTimeout(() => setStatusMessage(''), 3000);
+  };
+
+  const getAuthHeaders = (extra?: Record<string, string>): Record<string, string> => ({
+    ...(extra || {}),
+    ...(adminTokenRef.current ? { Authorization: `Bearer ${adminTokenRef.current}` } : {}),
+  });
+
+  const handleManualOrdersRefresh = async () => {
+    setRefreshingOrders(true);
+    try {
+      await onRefreshOrders(adminTokenRef.current);
+      notify('Данные заказов обновлены');
+    } finally {
+      setRefreshingOrders(false);
+    }
+  };
+
+  const handleUnauthorized = () => {
+    onAdminTokenChange?.(null);
+    setAuthenticated(false);
+    setAuthError('Сессия истекла. Войдите снова.');
+  };
+
+  const handleAuthSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+
+    const trimmed = passwordInput.trim();
+    if (!passwordConfigured) {
+      if (trimmed.length < 4) {
+        setAuthError('Придумайте пароль длиной минимум 4 символа');
+        return;
+      }
+      if (trimmed !== passwordConfirm.trim()) {
+        setAuthError('Пароли не совпадают');
+        return;
+      }
+    } else if (!trimmed) {
+      setAuthError('Введите пароль владельца');
+      return;
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const endpoint = passwordConfigured ? '/api/admin/login' : '/api/admin/setup';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: trimmed }),
+      });
+      const data = (await res.json()) as { ok?: boolean; token?: string; error?: string };
+      if (!res.ok) {
+        setAuthError(data.error || 'Не удалось выполнить вход');
+        return;
+      }
+      const nextToken = data.token || null;
+      adminTokenRef.current = nextToken;
+      onAdminTokenChange?.(nextToken);
+      setAuthenticated(true);
+      setPasswordConfigured(true);
+      setPasswordInput('');
+      setPasswordConfirm('');
+      await onRefreshOrders(nextToken);
+    } catch {
+      setAuthError('Ошибка соединения с сервером');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/admin/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      });
+    } finally {
+      adminTokenRef.current = null;
+      onAdminTokenChange?.(null);
+      setAuthenticated(false);
+      setEditingProduct(null);
+      setEditingCategory(null);
+    }
+  };
+
+  const handleProductPhotoUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file || !editingProduct) return;
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const url = await uploadImageFile(file, adminTokenRef.current);
+      setEditingProduct({ ...editingProduct, image: url });
+      notify('Фотография загружена');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка загрузки');
+    } finally {
+      input.value = '';
+      setSaving(false);
+    }
+  };
+
+  const handleCategoryPhotoUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file || !editingCategory) return;
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const url = await uploadImageFile(file, adminTokenRef.current);
+      setEditingCategory({ ...editingCategory, image: url });
+      notify('Фотография категории загружена');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка загрузки');
+    } finally {
+      input.value = '';
+      setSaving(false);
+    }
+  };
+
+  const handleSaveProduct = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingProduct?.name?.trim()) {
+      setErrorMessage('Введите название товара');
+      return;
+    }
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const cleanedVariants: ProductVariant[] = (editingProduct.variants || [])
+        .map((v, idx) => ({
+          id: v.id || `var_${Date.now()}_${idx}`,
+          label: (v.label || '').trim(),
+          price: Math.max(0, Math.round(Number(v.price) || 0)),
+        }))
+        .filter((v) => v.label.length > 0);
+
+      const basePrice =
+        cleanedVariants.length > 0
+          ? Math.min(...cleanedVariants.map((v) => v.price))
+          : Math.max(0, Math.round(Number(editingProduct.price) || 0));
+
+      const payload = {
+        name: editingProduct.name.trim(),
+        categoryId: editingProduct.categoryId || categories[0]?.id,
+        subcategory: editingProduct.subcategory?.trim() || '',
+        price: basePrice,
+        unit: editingProduct.unit || 'кг',
+        minOrder: Number(editingProduct.minOrder) || 0.5,
+        description: editingProduct.description || '',
+        image: editingProduct.image || '/assets/piknik/bgm.webp',
+        inStock: editingProduct.inStock !== false,
+        isHit: Boolean(editingProduct.isHit),
+        isNew: Boolean(editingProduct.isNew),
+        variants: cleanedVariants,
+      };
+
+      const url = isNewProduct
+        ? '/api/products'
+        : `/api/products/${encodeURIComponent(editingProduct.id || '')}`;
+      const method = isNewProduct ? 'POST' : 'PUT';
+
+      const res = await fetch(url, {
+        method,
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const err = (await res.json()) as { error?: string };
+        throw new Error(err.error || 'Не удалось сохранить товар');
+      }
+      await onRefreshStore();
+      setEditingProduct(null);
+      notify(isNewProduct ? 'Товар добавлен' : 'Изменения сохранены');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка сохранения');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteProduct = async (product: Product) => {
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch(`/api/products/${encodeURIComponent(product.id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) throw new Error('Не удалось удалить товар');
+      await onRefreshStore();
+      notify(`Товар «${product.name}» удалён`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка удаления');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleQuickToggleStock = async (product: Product) => {
+    try {
+      const res = await fetch(`/api/products/${encodeURIComponent(product.id)}`, {
+        method: 'PUT',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ inStock: !product.inStock }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      await onRefreshStore();
+    } catch {
+      setErrorMessage('Не удалось обновить статус наличия');
+    }
+  };
+
+  const handleQuickChangeCategory = async (product: Product, categoryId: string) => {
+    if (!categoryId || categoryId === product.categoryId) return;
+    try {
+      const res = await fetch(`/api/products/${encodeURIComponent(product.id)}`, {
+        method: 'PUT',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ categoryId }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) throw new Error('Не удалось изменить категорию');
+      await onRefreshStore();
+      notify(`Категория «${product.name}» обновлена`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Не удалось изменить категорию');
+    }
+  };
+
+  const handleSaveInlinePrice = async (product: Product) => {
+    setSavingInlineId(product.id);
+    setErrorMessage('');
+    try {
+      const bodyPayload: Record<string, unknown> = {};
+      if (product.variants && product.variants.length > 0) {
+        const draftMap = inlineVariantPrices[product.id] || {};
+        const nextVariants = product.variants.map((v) => {
+          const raw = draftMap[v.id];
+          const parsed = raw !== undefined ? Math.max(0, Math.round(Number(raw) || 0)) : v.price;
+          return { ...v, price: parsed };
+        });
+        bodyPayload.variants = nextVariants;
+        bodyPayload.price = Math.min(...nextVariants.map((v) => v.price));
+      } else {
+        const raw = inlinePrices[product.id];
+        if (raw === undefined) {
+          setSavingInlineId(null);
+          return;
+        }
+        bodyPayload.price = Math.max(0, Math.round(Number(raw) || 0));
+      }
+
+      const res = await fetch(`/api/products/${encodeURIComponent(product.id)}`, {
+        method: 'PUT',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(bodyPayload),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) throw new Error('Не удалось обновить цену');
+
+      await onRefreshStore();
+      setInlinePrices((prev) => {
+        const next = { ...prev };
+        delete next[product.id];
+        return next;
+      });
+      setInlineVariantPrices((prev) => {
+        const next = { ...prev };
+        delete next[product.id];
+        return next;
+      });
+      notify(`Цена «${product.name}» обновлена`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка обновления цены');
+    } finally {
+      setSavingInlineId(null);
+    }
+  };
+
+  const handleSaveCategory = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingCategory?.name?.trim()) {
+      setErrorMessage('Введите название категории');
+      return;
+    }
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const payload = {
+        name: editingCategory.name.trim(),
+        subtitle: editingCategory.subtitle?.trim() || '',
+        image: editingCategory.image?.trim() || '/assets/piknik/bgm.webp',
+        order: Number(editingCategory.order) || categories.length + 1,
+      };
+      const url = isNewCategory
+        ? '/api/categories'
+        : `/api/categories/${encodeURIComponent(editingCategory.id || '')}`;
+      const method = isNewCategory ? 'POST' : 'PUT';
+
+      const res = await fetch(url, {
+        method,
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const err = (await res.json()) as { error?: string };
+        throw new Error(err.error || 'Не удалось сохранить категорию');
+      }
+      await onRefreshStore();
+      setEditingCategory(null);
+      notify(isNewCategory ? 'Категория добавлена' : 'Категория обновлена');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка сохранения');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteCategory = async (category: Category) => {
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch(`/api/categories/${encodeURIComponent(category.id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) throw new Error('Не удалось удалить категорию');
+      await onRefreshStore();
+      notify(`Категория «${category.name}» удалена`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка удаления');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUpdateOrderStatus = async (orderId: string, status: Order['status']) => {
+    try {
+      const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        await onRefreshOrders(adminTokenRef.current);
+        notify(`Статус заказа изменён на «${status}»`);
+      }
+    } catch {
+      setErrorMessage('Не удалось обновить статус заказа');
+    }
+  };
+
+  const handleUpdateOrderTotal = async (orderId: string, newTotal: number) => {
+    try {
+      const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ total: newTotal }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        await onRefreshOrders(adminTokenRef.current);
+        notify(`Сумма заказа обновлена: ${newTotal} ₽`);
+        setEditingOrderTotalId(null);
+      }
+    } catch {
+      setErrorMessage('Не удалось обновить сумму заказа');
+    }
+  };
+
+  const handleSaveSettings = async (nextSettings: StoreSettings) => {
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'PUT',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(nextSettings),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const err = (await res.json()) as { error?: string };
+        throw new Error(err.error || 'Не удалось сохранить настройки');
+      }
+      await onRefreshStore();
+      notify(
+        nextSettings.announcementEnabled
+          ? 'Анонс-баннер включён на сайте'
+          : 'Анонс-баннер отключён',
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка сохранения настроек');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSendDailyTelegramReport = async () => {
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch('/api/admin/telegram-daily-report', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const err = (await res.json()) as { error?: string };
+        throw new Error(err.error || 'Не удалось отправить отчёт за день');
+      }
+      notify('Итоговый отчёт за сегодня отправлен');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка отправки отчёта');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/80 backdrop-blur-[3px]"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="admin-modal-title"
+      onClick={onClose}
+    >
+      <div
+        className={`bg-[#121313] text-white border border-white/15 rounded-2xl w-full flex flex-col shadow-2xl overflow-hidden ${
+          authenticated ? 'max-w-5xl h-[92vh]' : 'max-w-md'
+        }`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Top bar */}
+        <div className="px-4 sm:px-6 py-4 bg-[#0C0D0D] text-white flex items-center justify-between gap-4 border-b border-white/10">
+          <div className="min-w-0">
+            <h2
+              id="admin-modal-title"
+              className="font-display text-lg sm:text-xl font-semibold text-[#FACC15] truncate"
+            >
+              Панель управления «Пикник»
+            </h2>
+            <p className="text-xs text-white/60 mt-0.5 truncate">
+              {authenticated
+                ? 'Редактирование категорий, цен, фотографий и обработка заказов'
+                : 'Доступ только для владельца магазина'}
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {authenticated && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                title="Выйти из панели управления"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white/75 hover:border-[#FACC15]/60 hover:text-[#FACC15] transition-colors cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Выйти</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Закрыть панель управления"
+              className="w-10 h-10 -mr-2 flex items-center justify-center rounded-lg text-white/75 hover:bg-white/10 hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Owner Auth Gate */}
+        {authLoading ? (
+          <div className="p-10 text-center text-sm text-white/65 bg-[#121313]">
+            Проверка доступа...
+          </div>
+        ) : !authenticated ? (
+          <form onSubmit={handleAuthSubmit} className="p-6 space-y-4 bg-[#121313]">
+            <div className="flex items-center gap-3 p-3.5 rounded-xl bg-[#171918] border border-white/10">
+              <div className="w-10 h-10 rounded-lg bg-[#FACC15]/15 border border-[#FACC15]/40 flex items-center justify-center text-[#FACC15] shrink-0">
+                <Lock className="w-5 h-5" />
+              </div>
+              <div className="text-xs text-white/75 leading-relaxed">
+                {passwordConfigured
+                  ? 'Введите пароль владельца, чтобы управлять ценами, товарами и заказами.'
+                  : 'Первичная настройка: придумайте пароль владельца для защиты панели управления.'}
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="admin-password"
+                className="block text-xs font-medium text-white/75 mb-1.5"
+              >
+                {passwordConfigured ? 'Пароль владельца' : 'Новый пароль (от 4 символов)'}
+              </label>
+              <div className="relative">
+                <input
+                  id="admin-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoFocus
+                  required
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full h-11 pl-3.5 pr-11 rounded-lg border border-white/15 bg-[#171918] text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Скрыть пароль' : 'Показать пароль'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-white/55 hover:text-white cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            {!passwordConfigured && (
+              <div>
+                <label
+                  htmlFor="admin-password-confirm"
+                  className="block text-xs font-medium text-white/75 mb-1.5"
+                >
+                  Повторите пароль
+                </label>
+                <input
+                  id="admin-password-confirm"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  value={passwordConfirm}
+                  onChange={(e) => setPasswordConfirm(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full h-11 px-3.5 rounded-lg border border-white/15 bg-[#171918] text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                />
+              </div>
+            )}
+
+            {authError && (
+              <p className="text-xs text-red-400 font-medium" role="alert">
+                {authError}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={authSubmitting}
+              className="w-full h-11 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {authSubmitting
+                ? 'Вход...'
+                : passwordConfigured
+                  ? 'Войти в админ-панель'
+                  : 'Сохранить пароль и войти'}
+            </button>
+          </form>
+        ) : (
+          <>
+            {/* Navigation tabs */}
+            <div className="px-4 sm:px-6 pt-3 pb-0 bg-[#0C0D0D] border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-1 overflow-x-auto max-w-full">
+                <button
+                  type="button"
+                  onClick={() => setTab('products')}
+                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    tab === 'products'
+                      ? 'border-[#FACC15] text-[#FACC15]'
+                      : 'border-transparent text-white/65 hover:text-white'
+                  }`}
+                >
+                  <Package className="w-4 h-4" />
+                  <span>Товары ({products.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('categories')}
+                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    tab === 'categories'
+                      ? 'border-[#FACC15] text-[#FACC15]'
+                      : 'border-transparent text-white/65 hover:text-white'
+                  }`}
+                >
+                  <FolderOpen className="w-4 h-4" />
+                  <span>Категории ({categories.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('orders')}
+                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    tab === 'orders'
+                      ? 'border-[#FACC15] text-[#FACC15]'
+                      : 'border-transparent text-white/65 hover:text-white'
+                  }`}
+                >
+                  <ClipboardList className="w-4 h-4" />
+                  <span>Заказы ({orders.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('stats')}
+                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    tab === 'stats'
+                      ? 'border-[#FACC15] text-[#FACC15]'
+                      : 'border-transparent text-white/65 hover:text-white'
+                  }`}
+                >
+                  <BarChart3 className="w-4 h-4" />
+                  <span>Статистика</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('settings')}
+                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    tab === 'settings'
+                      ? 'border-[#FACC15] text-[#FACC15]'
+                      : 'border-transparent text-white/65 hover:text-white'
+                  }`}
+                >
+                  <Megaphone className="w-4 h-4" />
+                  <span>Анонс-баннер</span>
+                </button>
+              </div>
+
+              {statusMessage && (
+                <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#FACC15] pb-2">
+                  <Check className="w-3.5 h-3.5" />
+                  <span>{statusMessage}</span>
+                </div>
+              )}
+              {errorMessage && (
+                <div className="text-xs font-medium text-red-400 pb-2">{errorMessage}</div>
+              )}
+            </div>
+
+            {/* Body */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-[#121313]">
+              {tab === 'products' && (
+                <div className="space-y-4">
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+                    <div className="flex flex-col sm:flex-row gap-2.5 flex-1">
+                      <div className="relative flex-1 max-w-xs">
+                        <Search className="w-4 h-4 text-white/45 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="search"
+                          value={search}
+                          onChange={(e) => setSearch(e.target.value)}
+                          placeholder="Поиск товара..."
+                          className="w-full h-10 pl-9 pr-3 rounded-lg border border-white/15 bg-[#171918] text-sm text-white placeholder:text-white/40 focus:outline-none focus:ring-2 focus:ring-[#FACC15]"
+                        />
+                      </div>
+                      <select
+                        value={catFilter}
+                        onChange={(e) => setCatFilter(e.target.value)}
+                        className="h-10 px-3 rounded-lg border border-white/15 bg-[#171918] text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#FACC15]"
+                      >
+                        <option value="all">Все категории</option>
+                        {categories.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsNewProduct(true);
+                        setEditingProduct({
+                          name: '',
+                          categoryId: categories[0]?.id || '19216',
+                          subcategory: '',
+                          price: 500,
+                          unit: 'кг',
+                          minOrder: 0.5,
+                          description: '',
+                          image: '/assets/piknik/bgm.webp',
+                          inStock: true,
+                          isHit: false,
+                          isNew: false,
+                        });
+                      }}
+                      className="inline-flex items-center justify-center gap-2 px-4 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] cursor-pointer whitespace-nowrap"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Добавить товар</span>
+                    </button>
+                  </div>
+
+                  {filteredProducts.length === 0 ? (
+                    <div className="py-12 text-center text-sm text-white/60 border border-white/10 rounded-xl bg-[#171918]">
+                      По вашему запросу товары не найдены.
+                    </div>
+                  ) : (
+                    <>
+                      {/* Mobile & Tablet Card View (no horizontal clipping) */}
+                      <div className="lg:hidden space-y-3">
+                        {filteredProducts.map((p) => (
+                          <div
+                            key={p.id}
+                            className="border border-white/10 rounded-xl p-4 bg-[#171918] space-y-3"
+                          >
+                            <div className="flex items-start gap-3">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsNewProduct(false);
+                                  setEditingProduct({ ...p });
+                                }}
+                                title="Изменить фото и параметры товара"
+                                className="relative w-16 h-16 rounded-lg overflow-hidden bg-[#0C0D0D] shrink-0 border border-white/15 hover:border-[#FACC15] group cursor-pointer"
+                              >
+                                <ResilientImage
+                                  src={p.image}
+                                  alt={p.name}
+                                  className="w-full h-full object-cover"
+                                />
+                                <span className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                                  <Pencil className="w-4 h-4 text-[#FACC15]" />
+                                </span>
+                              </button>
+                              <div className="flex-1 min-w-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setIsNewProduct(false);
+                                    setEditingProduct({ ...p });
+                                  }}
+                                  className="text-left font-medium text-white hover:text-[#FACC15] transition-colors line-clamp-2 cursor-pointer"
+                                >
+                                  {p.name}
+                                </button>
+                                <div className="text-xs text-white/55 tabular-nums mt-0.5">
+                                  мин. {formatQuantity(p.minOrder, p.unit)}
+                                  {p.subcategory ? ` · ${p.subcategory}` : ''}
+                                  {p.tag ? ` · ${p.tag}` : ''}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleQuickToggleStock(p)}
+                                className={`text-xs font-medium px-2.5 py-1 rounded cursor-pointer border shrink-0 ${
+                                  p.inStock
+                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                    : 'bg-white/5 text-white/55 border-white/15'
+                                }`}
+                              >
+                                {p.inStock ? 'Активен' : 'Скрыт'}
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                              <div>
+                                <label className="block text-[11px] text-white/55 mb-1">
+                                  Категория
+                                </label>
+                                <select
+                                  value={p.categoryId}
+                                  onChange={(e) =>
+                                    void handleQuickChangeCategory(p, e.target.value)
+                                  }
+                                  aria-label={`Категория ${p.name}`}
+                                  className="w-full h-9 px-2.5 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs text-white focus:outline-none focus:ring-2 focus:ring-[#FACC15] cursor-pointer"
+                                >
+                                  {categories.map((c) => (
+                                    <option key={c.id} value={c.id}>
+                                      {c.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              <div>
+                                <label className="block text-[11px] text-white/55 mb-1">
+                                  Цена
+                                </label>
+                                {p.variants && p.variants.length > 0 ? (
+                                  <div className="space-y-1.5">
+                                    {p.variants.map((v) => {
+                                      const draftVal =
+                                        inlineVariantPrices[p.id]?.[v.id] ?? String(v.price);
+                                      const isChanged =
+                                        inlineVariantPrices[p.id]?.[v.id] !== undefined &&
+                                        Number(draftVal) !== v.price;
+                                      return (
+                                        <div
+                                          key={v.id}
+                                          className="flex items-center justify-between gap-2 text-xs"
+                                        >
+                                          <span className="text-white/75 font-medium">
+                                            {v.label}:
+                                          </span>
+                                          <div className="flex items-center gap-1">
+                                            <input
+                                              type="number"
+                                              min={0}
+                                              step={1}
+                                              aria-label={`Цена ${p.name} (${v.label})`}
+                                              value={draftVal}
+                                              onChange={(e) => {
+                                                const val = e.target.value;
+                                                setInlineVariantPrices((prev) => ({
+                                                  ...prev,
+                                                  [p.id]: { ...(prev[p.id] || {}), [v.id]: val },
+                                                }));
+                                              }}
+                                              onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                  e.preventDefault();
+                                                  void handleSaveInlinePrice(p);
+                                                }
+                                              }}
+                                              className={`w-20 h-8 px-2 rounded border text-xs font-semibold text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-[#FACC15] ${
+                                                isChanged
+                                                  ? 'border-[#FACC15] bg-[#FACC15]/15 text-[#FACC15]'
+                                                  : 'border-white/15 bg-[#0C0D0D] text-white'
+                                              }`}
+                                            />
+                                            <span className="text-white/55">₽</span>
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                    {inlineVariantPrices[p.id] &&
+                                      p.variants.some(
+                                        (v) =>
+                                          inlineVariantPrices[p.id]?.[v.id] !== undefined &&
+                                          Number(inlineVariantPrices[p.id][v.id]) !== v.price,
+                                      ) && (
+                                        <button
+                                          type="button"
+                                          disabled={savingInlineId === p.id}
+                                          onClick={() => void handleSaveInlinePrice(p)}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#FACC15] text-[#0C0D0D] text-[11px] font-semibold hover:bg-[#EAB308] cursor-pointer"
+                                        >
+                                          <Check className="w-3 h-3" />
+                                          <span>Сохранить цены</span>
+                                        </button>
+                                      )}
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      step={1}
+                                      aria-label={`Цена ${p.name}`}
+                                      value={inlinePrices[p.id] ?? String(p.price)}
+                                      onChange={(e) =>
+                                        setInlinePrices((prev) => ({
+                                          ...prev,
+                                          [p.id]: e.target.value,
+                                        }))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          void handleSaveInlinePrice(p);
+                                        }
+                                      }}
+                                      className={`w-24 h-9 px-2.5 rounded border text-sm font-semibold text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-[#FACC15] ${
+                                        inlinePrices[p.id] !== undefined &&
+                                        Number(inlinePrices[p.id]) !== p.price
+                                          ? 'border-[#FACC15] bg-[#FACC15]/15 text-[#FACC15]'
+                                          : 'border-white/15 bg-[#0C0D0D] text-white'
+                                      }`}
+                                    />
+                                    <span className="text-xs text-white/55">₽ / {p.unit}</span>
+                                    {inlinePrices[p.id] !== undefined &&
+                                      Number(inlinePrices[p.id]) !== p.price && (
+                                        <button
+                                          type="button"
+                                          disabled={savingInlineId === p.id}
+                                          onClick={() => void handleSaveInlinePrice(p)}
+                                          title="Сохранить новую цену"
+                                          aria-label={`Сохранить цену ${p.name}`}
+                                          className="w-9 h-9 inline-flex items-center justify-center rounded bg-[#FACC15] text-[#0C0D0D] hover:bg-[#EAB308] cursor-pointer shrink-0"
+                                        >
+                                          <Check className="w-4 h-4" />
+                                        </button>
+                                      )}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 pt-2 border-t border-white/10">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsNewProduct(false);
+                                  setEditingProduct({ ...p });
+                                }}
+                                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white hover:border-[#FACC15] hover:text-[#FACC15] cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                                <span>Изменить (фото, категория)</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteProduct(p)}
+                                aria-label={`Удалить ${p.name}`}
+                                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-red-400 hover:bg-red-500/15 hover:border-red-400/50 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Удалить</span>
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* Desktop Compact Table View (fits 100% inside max-w-5xl, no horizontal overflow) */}
+                      <div className="hidden lg:block border border-white/10 rounded-xl overflow-hidden bg-[#171918]">
+                        <table className="w-full text-left border-collapse text-sm">
+                          <thead className="bg-[#0C0D0D] text-xs text-white/60 border-b border-white/10">
+                            <tr>
+                              <th className="py-3 px-3.5 font-medium">Товар</th>
+                              <th className="py-3 px-3 font-medium w-44">Категория</th>
+                              <th className="py-3 px-3 font-medium w-52">Цена</th>
+                              <th className="py-3 px-3 font-medium w-24">Статус</th>
+                              <th className="py-3 px-3.5 font-medium text-right w-40">Действия</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/10">
+                            {filteredProducts.map((p) => (
+                              <tr key={p.id} className="hover:bg-white/[0.03]">
+                                <td className="py-3 px-3.5">
+                                  <div className="flex items-center gap-3 min-w-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setIsNewProduct(false);
+                                        setEditingProduct({ ...p });
+                                      }}
+                                      title="Изменить фото и товар"
+                                      className="relative w-11 h-11 rounded-lg overflow-hidden bg-[#0C0D0D] shrink-0 border border-white/15 hover:border-[#FACC15] group cursor-pointer"
+                                    >
+                                      <ResilientImage
+                                        src={p.image}
+                                        alt={p.name}
+                                        className="w-full h-full object-cover"
+                                      />
+                                      <span className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                                        <Pencil className="w-3.5 h-3.5 text-[#FACC15]" />
+                                      </span>
+                                    </button>
+                                    <div className="min-w-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setIsNewProduct(false);
+                                          setEditingProduct({ ...p });
+                                        }}
+                                        className="text-left font-medium text-white hover:text-[#FACC15] transition-colors truncate block max-w-[220px] cursor-pointer"
+                                        title={p.name}
+                                      >
+                                        {p.name}
+                                      </button>
+                                      <div className="text-xs text-white/55 tabular-nums truncate max-w-[220px]">
+                                        мин. {formatQuantity(p.minOrder, p.unit)}
+                                        {p.subcategory ? ` · ${p.subcategory}` : ''}
+                                        {p.tag ? ` · ${p.tag}` : ''}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="py-3 px-3">
+                                  <select
+                                    value={p.categoryId}
+                                    onChange={(e) =>
+                                      void handleQuickChangeCategory(p, e.target.value)
+                                    }
+                                    aria-label={`Категория ${p.name}`}
+                                    className="w-full h-8 px-2 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs text-white/90 focus:outline-none focus:ring-2 focus:ring-[#FACC15] cursor-pointer"
+                                  >
+                                    {categories.map((c) => (
+                                      <option key={c.id} value={c.id}>
+                                        {c.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </td>
+                                <td className="py-3 px-3 font-semibold text-white tabular-nums">
+                                  {p.variants && p.variants.length > 0 ? (
+                                    <div className="space-y-1.5">
+                                      {p.variants.map((v) => {
+                                        const draftVal =
+                                          inlineVariantPrices[p.id]?.[v.id] ?? String(v.price);
+                                        const isChanged =
+                                          inlineVariantPrices[p.id]?.[v.id] !== undefined &&
+                                          Number(draftVal) !== v.price;
+                                        return (
+                                          <div
+                                            key={v.id}
+                                            className="flex items-center justify-between gap-1.5 text-xs"
+                                          >
+                                            <span className="text-white/70 font-medium whitespace-nowrap">
+                                              {v.label}:
+                                            </span>
+                                            <div className="flex items-center gap-1">
+                                              <input
+                                                type="number"
+                                                min={0}
+                                                step={1}
+                                                aria-label={`Цена ${p.name} (${v.label})`}
+                                                value={draftVal}
+                                                onChange={(e) => {
+                                                  const val = e.target.value;
+                                                  setInlineVariantPrices((prev) => ({
+                                                    ...prev,
+                                                    [p.id]: {
+                                                      ...(prev[p.id] || {}),
+                                                      [v.id]: val,
+                                                    },
+                                                  }));
+                                                }}
+                                                onKeyDown={(e) => {
+                                                  if (e.key === 'Enter') {
+                                                    e.preventDefault();
+                                                    void handleSaveInlinePrice(p);
+                                                  }
+                                                }}
+                                                className={`w-18 h-8 px-2 rounded border text-xs font-semibold text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-[#FACC15] ${
+                                                  isChanged
+                                                    ? 'border-[#FACC15] bg-[#FACC15]/15 text-[#FACC15]'
+                                                    : 'border-white/15 bg-[#0C0D0D] text-white'
+                                                }`}
+                                              />
+                                              <span className="text-white/55">₽</span>
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                      {inlineVariantPrices[p.id] &&
+                                        p.variants.some(
+                                          (v) =>
+                                            inlineVariantPrices[p.id]?.[v.id] !== undefined &&
+                                            Number(inlineVariantPrices[p.id][v.id]) !== v.price,
+                                        ) && (
+                                          <button
+                                            type="button"
+                                            disabled={savingInlineId === p.id}
+                                            onClick={() => void handleSaveInlinePrice(p)}
+                                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#FACC15] text-[#0C0D0D] text-[11px] font-semibold hover:bg-[#EAB308] cursor-pointer"
+                                          >
+                                            <Check className="w-3 h-3" />
+                                            <span>Сохранить цены</span>
+                                          </button>
+                                        )}
+                                    </div>
+                                  ) : (
+                                    <div className="flex items-center gap-1.5 whitespace-nowrap">
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        step={1}
+                                        aria-label={`Цена ${p.name}`}
+                                        value={inlinePrices[p.id] ?? String(p.price)}
+                                        onChange={(e) =>
+                                          setInlinePrices((prev) => ({
+                                            ...prev,
+                                            [p.id]: e.target.value,
+                                          }))
+                                        }
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            void handleSaveInlinePrice(p);
+                                          }
+                                        }}
+                                        className={`w-20 h-8 px-2 rounded border text-sm font-semibold text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-[#FACC15] ${
+                                          inlinePrices[p.id] !== undefined &&
+                                          Number(inlinePrices[p.id]) !== p.price
+                                            ? 'border-[#FACC15] bg-[#FACC15]/15 text-[#FACC15]'
+                                            : 'border-white/15 bg-[#0C0D0D] text-white'
+                                        }`}
+                                      />
+                                      <span className="text-xs font-normal text-white/55">
+                                        ₽ / {p.unit}
+                                      </span>
+                                      {inlinePrices[p.id] !== undefined &&
+                                        Number(inlinePrices[p.id]) !== p.price && (
+                                          <button
+                                            type="button"
+                                            disabled={savingInlineId === p.id}
+                                            onClick={() => void handleSaveInlinePrice(p)}
+                                            title="Сохранить новую цену"
+                                            aria-label={`Сохранить цену ${p.name}`}
+                                            className="w-8 h-8 inline-flex items-center justify-center rounded bg-[#FACC15] text-[#0C0D0D] hover:bg-[#EAB308] cursor-pointer shrink-0"
+                                          >
+                                            <Check className="w-4 h-4" />
+                                          </button>
+                                        )}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleQuickToggleStock(p)}
+                                    className={`text-xs font-medium px-2.5 py-1 rounded cursor-pointer border ${
+                                      p.inStock
+                                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                        : 'bg-white/5 text-white/55 border-white/15'
+                                    }`}
+                                  >
+                                    {p.inStock ? 'Активен' : 'Скрыт'}
+                                  </button>
+                                </td>
+                                <td className="py-3 px-3.5 text-right whitespace-nowrap">
+                                  <div className="inline-flex items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setIsNewProduct(false);
+                                        setEditingProduct({ ...p });
+                                      }}
+                                      aria-label={`Редактировать ${p.name}`}
+                                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white hover:border-[#FACC15] hover:text-[#FACC15] cursor-pointer"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                      <span>Изменить</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteProduct(p)}
+                                      aria-label={`Удалить ${p.name}`}
+                                      title="Удалить товар"
+                                      className="p-2 rounded-lg border border-white/10 bg-[#0C0D0D] text-white/65 hover:bg-red-500/15 hover:border-red-400/50 hover:text-red-400 cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {tab === 'categories' && (
+                <div className="space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3">
+                    <p className="text-sm text-white/65">
+                      Каждая категория отображается слайдом на главной странице и вкладкой в каталоге.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsNewCategory(true);
+                        setEditingCategory({
+                          name: '',
+                          subtitle: '',
+                          image: '/assets/piknik/bgm.webp',
+                          order: categories.length + 1,
+                        });
+                      }}
+                      className="inline-flex items-center justify-center gap-2 px-4 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Добавить категорию</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {categories.map((cat) => (
+                      <div
+                        key={cat.id}
+                        className="border border-white/10 rounded-xl p-4 flex gap-4 bg-[#171918]"
+                      >
+                        <div className="w-24 h-24 rounded-lg overflow-hidden bg-[#0C0D0D] shrink-0 border border-white/10">
+                          <ResilientImage
+                            src={cat.image}
+                            alt={cat.name}
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                        <div className="flex-1 min-w-0 flex flex-col justify-between">
+                          <div>
+                            <div className="flex items-center justify-between gap-2">
+                              <h3 className="font-semibold text-white truncate">{cat.name}</h3>
+                              <span className="text-xs text-[#FACC15] tabular-nums font-medium">
+                                #{cat.order}
+                              </span>
+                            </div>
+                            <p className="text-xs text-white/60 mt-1 line-clamp-2">
+                              {cat.subtitle}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 pt-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsNewCategory(false);
+                                setEditingCategory({ ...cat });
+                              }}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white hover:border-[#FACC15] hover:text-[#FACC15] cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span>Изменить</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCategory(cat)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-red-400 hover:bg-red-500/15 hover:border-red-400/50 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Удалить</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {tab === 'orders' && (
+                <div className="space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 flex-1">
+                      <div className="relative flex-1 max-w-xs">
+                        <Search className="w-4 h-4 text-white/45 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="search"
+                          value={orderSearch}
+                          onChange={(e) => setOrderSearch(e.target.value)}
+                          placeholder="Поиск по №, имени, телефону..."
+                          className="w-full h-9 pl-9 pr-3 rounded-lg border border-white/15 bg-[#171918] text-xs text-white placeholder:text-white/40 focus:outline-none focus:ring-2 focus:ring-[#FACC15]"
+                        />
+                      </div>
+                      <div className="text-xs text-white/60 whitespace-nowrap">
+                        Всего: <strong className="text-white tabular-nums">{orders.length}</strong>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleManualOrdersRefresh()}
+                      disabled={refreshingOrders}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white/85 hover:border-[#FACC15]/60 hover:text-[#FACC15] disabled:opacity-50 transition-colors cursor-pointer shrink-0"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${refreshingOrders ? 'animate-spin' : ''}`} />
+                      <span>Обновить</span>
+                    </button>
+                  </div>
+                  {(() => {
+                    const q = normalizeSearchText(orderSearch);
+                    const filteredOrders = q
+                      ? orders.filter(
+                          (o) =>
+                            normalizeSearchText(o.orderNumber).includes(q) ||
+                            normalizeSearchText(o.customerName).includes(q) ||
+                            normalizeSearchText(o.phone).includes(q) ||
+                            normalizeSearchText(o.address).includes(q),
+                        )
+                      : orders;
+
+                    if (filteredOrders.length === 0) {
+                      return (
+                        <div className="py-14 text-center text-sm text-white/60">
+                          {orders.length === 0
+                            ? 'Поступивших заказов пока нет.'
+                            : 'Заказы по вашему запросу не найдены.'}
+                        </div>
+                      );
+                    }
+
+                    return filteredOrders.map((order) => {
+                      const copyOrderText = () => {
+                        const lines = [
+                          `Заказ ${order.orderNumber} (${order.status})`,
+                          `Клиент: ${order.customerName}, ${order.phone}`,
+                          `${order.deliveryType === 'pickup' ? 'Самовывоз' : 'Доставка'}: ${order.address}${order.apartment ? `, ${order.apartment}` : ''}`,
+                          `Слот: ${order.deliveryDate} · ${order.deliverySlot}`,
+                          `Оплата: ${order.paymentMethod === 'card' ? 'Картой' : `Наличными${order.cashChange ? ` (сдача с ${order.cashChange})` : ''}`}`,
+                          'Состав:',
+                          ...order.items.map(
+                            (it) =>
+                              `- ${it.name}${it.variantLabel ? ` (${it.variantLabel})` : ''} × ${formatQuantity(it.quantity, it.unit)} = ${formatPrice(Math.round(it.price * it.quantity))}`,
+                          ),
+                          `Итого: ${formatPrice(order.total)}`,
+                        ];
+                        void navigator.clipboard?.writeText(lines.join('\n')).then(() => {
+                          notify(`Состав заказа ${order.orderNumber} скопирован`);
+                        });
+                      };
+
+                      return (
+                        <div
+                          key={order.id}
+                          className="border border-white/10 rounded-xl p-5 bg-[#171918] space-y-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <span className="font-semibold text-[#FACC15] tabular-nums">
+                                Заказ {order.orderNumber}
+                              </span>
+                              <span className="text-xs text-white/55 ml-2 tabular-nums">
+                                {new Intl.DateTimeFormat('ru-RU', {
+                                  day: 'numeric',
+                                  month: 'short',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                }).format(new Date(order.createdAt))}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={copyOrderText}
+                                title="Скопировать состав заказа"
+                                className="inline-flex items-center gap-1 h-9 px-2.5 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white/75 hover:border-[#FACC15]/60 hover:text-[#FACC15] cursor-pointer"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                                <span className="hidden sm:inline">Копировать</span>
+                              </button>
+                              <select
+                                value={order.status}
+                                onChange={(e) =>
+                                  handleUpdateOrderStatus(order.id, e.target.value as Order['status'])
+                                }
+                                aria-label={`Статус заказа ${order.orderNumber}`}
+                                className="h-9 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-semibold text-white focus:outline-none focus:ring-2 focus:ring-[#FACC15] cursor-pointer"
+                              >
+                                {ORDER_STATUSES.map((st) => (
+                                  <option key={st} value={st}>
+                                    {st}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-white/65">
+                            <div>
+                              Клиент: <strong className="text-white">{order.customerName}</strong> ·{' '}
+                              <span className="tabular-nums">{order.phone}</span>
+                            </div>
+                            <div>
+                              {order.deliveryType === 'pickup' ? 'Самовывоз' : 'Доставка'}:{' '}
+                              <strong className="text-white">{order.address}</strong>
+                              {order.apartment ? `, ${order.apartment}` : ''}
+                            </div>
+                            <div>
+                              Слот: <strong className="text-white">{order.deliveryDate}</strong> (
+                              {order.deliverySlot})
+                            </div>
+                            <div>
+                              Оплата:{' '}
+                              <strong className="text-white">
+                                {order.paymentMethod === 'card'
+                                  ? 'Картой'
+                                  : `Наличными${order.cashChange ? ` (сдача с ${order.cashChange})` : ''}`}
+                              </strong>{' '}
+                              · Итого:{' '}
+                              <strong className="text-[#FACC15] tabular-nums">
+                                {formatPrice(order.total)}
+                              </strong>
+                            </div>
+                          </div>
+
+                          <div className="pt-2 border-t border-white/10 text-xs text-white/80 space-y-1">
+                            {order.items.map((it) => (
+                              <div
+                                key={`${it.productId}_${it.variantId || 'base'}`}
+                                className="flex justify-between"
+                              >
+                                <span>
+                                  {it.name}
+                                  {it.variantLabel ? ` (${it.variantLabel})` : ''} ×{' '}
+                                  {formatQuantity(it.quantity, it.unit)}
+                                </span>
+                                <span className="tabular-nums font-medium text-white">
+                                  {formatPrice(Math.round(it.price * it.quantity))}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+              )}
+
+              {tab === 'stats' && (
+                <div className="space-y-5">
+                  {/* Date quick filters & custom date range */}
+                  <div className="rounded-xl border border-white/10 bg-[#171918] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {[
+                          { id: 'all', label: 'Всё время' },
+                          { id: 'today', label: 'Сегодня' },
+                          { id: 'yesterday', label: 'Вчера' },
+                          { id: 'week', label: 'Неделя' },
+                          { id: 'month', label: 'Месяц' },
+                        ].map((btn) => {
+                          const active = statsPreset === btn.id;
+                          return (
+                            <button
+                              key={btn.id}
+                              type="button"
+                              onClick={() =>
+                                applyStatsPreset(btn.id as Exclude<StatsPreset, 'custom'>)
+                              }
+                              className={`px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-[#FACC15] text-[#0C0D0D] border-[#FACC15]'
+                                  : 'bg-[#0C0D0D] text-white/80 border-white/15 hover:border-[#FACC15]/50 hover:text-white'
+                              }`}
+                            >
+                              {btn.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleSendDailyTelegramReport()}
+                          disabled={saving}
+                          title="Отправить сводку за сегодня (выполненные, отменённые и сумму)"
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-xs font-medium text-[#FACC15] hover:bg-[#FACC15]/20 disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>Отчёт за день</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleManualOrdersRefresh()}
+                          disabled={refreshingOrders}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white/85 hover:border-[#FACC15]/60 hover:text-[#FACC15] disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${refreshingOrders ? 'animate-spin' : ''}`} />
+                          <span>Обновить</span>
+                        </button>
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-white/55">
+                      Автоматический отчёт (выполненные, отменённые и общая сумма за день) формируется ежедневно в <strong className="text-white/80">20:00 МСК</strong>.
+                    </p>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div>
+                        <label
+                          htmlFor="stats-from"
+                          className="flex items-center gap-1.5 text-xs text-white/65 mb-1"
+                        >
+                          <Calendar className="w-3.5 h-3.5 text-[#FACC15]" />
+                          <span>С даты</span>
+                        </label>
+                        <input
+                          id="stats-from"
+                          type="date"
+                          value={statsFrom}
+                          onChange={(e) => {
+                            setStatsPreset('custom');
+                            setStatsFrom(e.target.value);
+                          }}
+                          className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#FACC15]"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="stats-to"
+                          className="flex items-center gap-1.5 text-xs text-white/65 mb-1"
+                        >
+                          <Calendar className="w-3.5 h-3.5 text-[#FACC15]" />
+                          <span>По дату</span>
+                        </label>
+                        <input
+                          id="stats-to"
+                          type="date"
+                          value={statsTo}
+                          onChange={(e) => {
+                            setStatsPreset('custom');
+                            setStatsTo(e.target.value);
+                          }}
+                          className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#FACC15]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* KPI Summary Cards */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="rounded-xl border border-white/10 bg-[#171918] p-4">
+                      <div className="text-xs text-white/60">Количество заказов</div>
+                      <div className="text-2xl font-bold text-white tabular-nums mt-1">
+                        {orderStats.totalCount}
+                      </div>
+                      <div className="text-[11px] text-white/55 mt-1 tabular-nums">
+                        Активных: {orderStats.activeCount} · Выполнено: {orderStats.doneCount}
+                        {orderStats.cancelledCount > 0
+                          ? ` · Отменено: ${orderStats.cancelledCount}`
+                          : ''}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-[#FACC15]/30 bg-[#171918] p-4">
+                      <div className="text-xs text-white/60">Общая стоимость заказов</div>
+                      <div className="text-2xl font-bold text-[#FACC15] tabular-nums mt-1">
+                        {formatPrice(orderStats.totalRevenue)}
+                      </div>
+                      <div className="text-[11px] text-white/55 mt-1">
+                        Без учёта отменённых заказов
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-white/10 bg-[#171918] p-4">
+                      <div className="text-xs text-white/60">Средний чек</div>
+                      <div className="text-2xl font-bold text-white tabular-nums mt-1">
+                        {formatPrice(orderStats.averageCheck)}
+                      </div>
+                      <div className="text-[11px] text-white/55 mt-1 tabular-nums">
+                        По {orderStats.validCount} принятым/активным заказам
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Filtered Order History */}
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-white">
+                        История заказов за период ({statsFilteredOrders.length})
+                      </h3>
+                    </div>
+
+                    {statsFilteredOrders.length === 0 ? (
+                      <div className="py-12 text-center text-sm text-white/60 rounded-xl border border-white/10 bg-[#171918]">
+                        За выбранный период заказов не найдено.
+                      </div>
+                    ) : (
+                      statsFilteredOrders.map((order) => (
+                        <div
+                          key={order.id}
+                          className="border border-white/10 rounded-xl p-4 sm:p-5 bg-[#171918] space-y-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <span className="font-semibold text-[#FACC15] tabular-nums">
+                                Заказ {order.orderNumber}
+                              </span>
+                              <span className="text-xs text-white/55 ml-2 tabular-nums">
+                                {new Intl.DateTimeFormat('ru-RU', {
+                                  day: 'numeric',
+                                  month: 'short',
+                                  year: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                }).format(new Date(order.createdAt))}
+                              </span>
+                            </div>
+
+                            <select
+                              value={order.status}
+                              onChange={(e) =>
+                                handleUpdateOrderStatus(order.id, e.target.value as Order['status'])
+                              }
+                              aria-label={`Статус заказа ${order.orderNumber}`}
+                              className="h-9 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-semibold text-white focus:outline-none focus:ring-2 focus:ring-[#FACC15] cursor-pointer"
+                            >
+                              {ORDER_STATUSES.map((st) => (
+                                <option key={st} value={st}>
+                                  {st}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-white/65">
+                            <div>
+                              Клиент: <strong className="text-white">{order.customerName}</strong> ·{' '}
+                              <span className="tabular-nums">{order.phone}</span>
+                            </div>
+                            <div>
+                              {order.deliveryType === 'pickup' ? 'Самовывоз' : 'Доставка'}:{' '}
+                              <strong className="text-white">{order.address}</strong>
+                              {order.apartment ? `, ${order.apartment}` : ''}
+                            </div>
+                            <div>
+                              Слот: <strong className="text-white">{order.deliveryDate}</strong> (
+                              {order.deliverySlot})
+                            </div>
+                            <div>
+                              Оплата:{' '}
+                              <strong className="text-white">
+                                {order.paymentMethod === 'card' ? 'Картой' : 'Наличными'}
+                              </strong>{' '}
+                              · Итого:{' '}
+                              <strong className="text-[#FACC15] tabular-nums">
+                                {formatPrice(order.total)}
+                              </strong>
+                            </div>
+                          </div>
+
+                          <div className="pt-2 border-t border-white/10 text-xs text-white/80 space-y-1">
+                            {order.items.map((it) => (
+                              <div
+                                key={`${it.productId}_${it.variantId || 'base'}`}
+                                className="flex justify-between"
+                              >
+                                <span>
+                                  {it.name}
+                                  {it.variantLabel ? ` (${it.variantLabel})` : ''} ×{' '}
+                                  {formatQuantity(it.quantity, it.unit)}
+                                </span>
+                                <span className="tabular-nums font-medium text-white">
+                                  {formatPrice(Math.round(it.price * it.quantity))}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {tab === 'settings' && (
+                <div className="max-w-2xl space-y-5">
+                  <div className="border border-white/10 rounded-xl p-5 bg-[#171918] space-y-5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div>
+                        <h3 className="font-display text-lg font-semibold text-white">
+                          Верхний анонс-баннер
+                        </h3>
+                        <p className="text-xs text-white/60 mt-1">
+                          Отображает жёлтую полосу объявления над шапкой сайта для всех посетителей.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => {
+                          const updated = {
+                            ...settingsDraft,
+                            announcementEnabled: !settingsDraft.announcementEnabled,
+                          };
+                          setSettingsDraft(updated);
+                          void handleSaveSettings(updated);
+                        }}
+                        className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
+                          settingsDraft.announcementEnabled
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
+                            : 'bg-white/5 text-white/75 border-white/15 hover:border-[#FACC15]/50 hover:text-[#FACC15]'
+                        }`}
+                      >
+                        <span
+                          className={`w-2.5 h-2.5 rounded-full ${
+                            settingsDraft.announcementEnabled ? 'bg-emerald-400' : 'bg-white/40'
+                          }`}
+                        />
+                        <span>
+                          {settingsDraft.announcementEnabled
+                            ? 'Включён на сайте'
+                            : 'Выключен'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {settingsDraft.announcementEnabled && (
+                      <div className="rounded-lg overflow-hidden border border-[#FACC15]/40">
+                        <div className="text-[11px] uppercase tracking-wider text-white/55 px-3 py-1 bg-[#0C0D0D]">
+                          Предпросмотр на сайте
+                        </div>
+                        <div className="bg-gradient-to-r from-[#FACC15] via-[#EAB308] to-[#FACC15] text-[#0C0D0D] px-4 py-2 text-xs font-bold text-center flex items-center justify-center gap-2 flex-wrap">
+                          <span>{settingsDraft.announcementText}</span>
+                          {settingsDraft.announcementLinkUrl && (
+                            <span className="inline-flex items-center gap-1 bg-[#0C0D0D] text-[#FACC15] px-2.5 py-0.5 rounded text-[11px] font-bold">
+                              {settingsDraft.announcementLinkText || 'Подробнее'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleSaveSettings(settingsDraft);
+                      }}
+                      className="space-y-4 pt-2 border-t border-white/10"
+                    >
+                      <div>
+                        <label className="block text-xs font-medium text-white/75 mb-1.5">
+                          Текст объявления
+                        </label>
+                        <input
+                          type="text"
+                          value={settingsDraft.announcementText}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              announcementText: e.target.value,
+                            })
+                          }
+                          placeholder="Например: 🔥 Горячие пельмени и бургеры на edaknd.ru"
+                          className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-medium text-white/75 mb-1.5">
+                            Текст кнопки
+                          </label>
+                          <input
+                            type="text"
+                            value={settingsDraft.announcementLinkText}
+                            onChange={(e) =>
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                announcementLinkText: e.target.value,
+                              })
+                            }
+                            placeholder="Перейти на edaknd.ru"
+                            className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-white/75 mb-1.5">
+                            Ссылка (URL)
+                          </label>
+                          <input
+                            type="url"
+                            value={settingsDraft.announcementLinkUrl}
+                            onChange={(e) =>
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                announcementLinkUrl: e.target.value,
+                              })
+                            }
+                            placeholder="https://edaknd.ru"
+                            className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          disabled={saving}
+                          className="inline-flex items-center gap-2 px-5 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                        >
+                          <Check className="w-4 h-4" />
+                          <span>{saving ? 'Сохранение...' : 'Сохранить текст и настройки'}</span>
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Product Edit / Create Submodal */}
+      {authenticated && editingProduct && (
+        <div
+          className="fixed inset-0 z-[65] flex items-center justify-center p-4 bg-black/75"
+          onClick={() => setEditingProduct(null)}
+        >
+          <form
+            onSubmit={handleSaveProduct}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-[#171918] text-white border border-white/15 rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-semibold text-[#FACC15]">
+                {isNewProduct ? 'Новый товар' : 'Редактировать товар'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingProduct(null)}
+                className="p-1.5 rounded-lg text-white/65 hover:bg-white/10 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-2.5">
+              <div className="text-xs font-medium text-white/75">Фотография товара</div>
+              <div className="flex items-center gap-4">
+                <div className="w-20 h-20 rounded-xl overflow-hidden bg-[#171918] border border-white/15 shrink-0">
+                  <ResilientImage
+                    src={editingProduct.image || ''}
+                    alt={editingProduct.name || 'Фото'}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <div className="flex-1 min-w-0 space-y-2">
+                  <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-[#FACC15]/40 bg-[#171918] text-xs font-medium text-[#FACC15] hover:bg-[#FACC15] hover:text-[#0C0D0D] transition-colors cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Загрузить новое фото</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      onChange={handleProductPhotoUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  <input
+                    type="text"
+                    value={editingProduct.image || ''}
+                    onChange={(e) =>
+                      setEditingProduct({ ...editingProduct, image: e.target.value })
+                    }
+                    placeholder="/assets/piknik/..."
+                    className="w-full h-9 px-3 rounded-lg border border-white/15 bg-[#171918] text-xs text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-white/70 mb-1">Название</label>
+              <input
+                type="text"
+                required
+                value={editingProduct.name || ''}
+                onChange={(e) => setEditingProduct({ ...editingProduct, name: e.target.value })}
+                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-white/70 mb-1">Категория</label>
+                <select
+                  value={editingProduct.categoryId || ''}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, categoryId: e.target.value })
+                  }
+                  className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                >
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-white/70 mb-1">
+                  Подкатегория
+                </label>
+                <input
+                  type="text"
+                  value={editingProduct.subcategory || ''}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, subcategory: e.target.value })
+                  }
+                  placeholder="Напр. Свинина"
+                  className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-white/70 mb-1">
+                  {editingProduct.variants && editingProduct.variants.length > 0
+                    ? 'Мин. цена (авто)'
+                    : 'Цена (₽)'}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="1"
+                  required
+                  disabled={Boolean(editingProduct.variants && editingProduct.variants.length > 0)}
+                  value={
+                    editingProduct.variants && editingProduct.variants.length > 0
+                      ? Math.min(
+                          ...editingProduct.variants.map((v) => Math.max(0, Number(v.price) || 0)),
+                        )
+                      : (editingProduct.price ?? 0)
+                  }
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, price: Number(e.target.value) })
+                  }
+                  className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums disabled:opacity-55 focus:outline-none focus:border-[#FACC15]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-white/70 mb-1">Ед. изм.</label>
+                <select
+                  value={editingProduct.unit || 'кг'}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, unit: e.target.value })
+                  }
+                  className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                >
+                  <option value="кг">кг</option>
+                  <option value="шт">шт</option>
+                  <option value="уп">уп</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-white/70 mb-1">Мин. заказ</label>
+                <input
+                  type="number"
+                  min={0.1}
+                  step={0.1}
+                  value={editingProduct.minOrder ?? 0.5}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, minOrder: Number(e.target.value) })
+                  }
+                  className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                />
+              </div>
+            </div>
+
+            {/* Variants / size-based prices */}
+            <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-white">
+                  Варианты веса / калибра (напр. 2–3 кг, 3–6 кг)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const existing = editingProduct.variants || [];
+                    setEditingProduct({
+                      ...editingProduct,
+                      variants: [
+                        ...existing,
+                        {
+                          id: `var_${Date.now()}_${existing.length}`,
+                          label: existing.length === 0 ? '2–3 кг' : '',
+                          price: Number(editingProduct.price) || 0,
+                        },
+                      ],
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-[11px] font-semibold hover:bg-[#EAB308] cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Добавить вариант</span>
+                </button>
+              </div>
+
+              {editingProduct.variants && editingProduct.variants.length > 0 ? (
+                <div className="space-y-2">
+                  {editingProduct.variants.map((variant, idx) => (
+                    <div key={variant.id || idx} className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={variant.label}
+                        placeholder="Напр. 2–3 кг"
+                        onChange={(e) => {
+                          const updated = [...(editingProduct.variants || [])];
+                          updated[idx] = { ...variant, label: e.target.value };
+                          setEditingProduct({ ...editingProduct, variants: updated });
+                        }}
+                        className="flex-1 h-9 px-2.5 rounded-lg border border-white/15 bg-[#171918] text-xs text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        step={1}
+                        value={variant.price}
+                        onChange={(e) => {
+                          const updated = [...(editingProduct.variants || [])];
+                          updated[idx] = { ...variant, price: Number(e.target.value) };
+                          setEditingProduct({ ...editingProduct, variants: updated });
+                        }}
+                        className="w-24 h-9 px-2.5 rounded-lg border border-white/15 bg-[#171918] text-xs text-white text-right tabular-nums font-semibold focus:outline-none focus:border-[#FACC15]"
+                      />
+                      <span className="text-xs text-white/55">₽</span>
+                      <button
+                        type="button"
+                        aria-label="Удалить вариант"
+                        onClick={() => {
+                          const updated = (editingProduct.variants || []).filter(
+                            (_, i) => i !== idx,
+                          );
+                          setEditingProduct({
+                            ...editingProduct,
+                            variants: updated.length > 0 ? updated : undefined,
+                          });
+                        }}
+                        className="p-1.5 rounded-lg text-white/60 hover:bg-red-500/15 hover:text-red-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11px] text-white/55">
+                  Если у товара несколько цен в зависимости от размера (как у сёмги 2–3 кг и 3–6 кг), добавьте варианты здесь.
+                </p>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-white/70 mb-1">Описание</label>
+              <textarea
+                rows={3}
+                value={editingProduct.description || ''}
+                onChange={(e) =>
+                  setEditingProduct({ ...editingProduct, description: e.target.value })
+                }
+                className="w-full p-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-5 pt-1 text-xs font-medium text-white/85">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editingProduct.inStock !== false}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, inStock: e.target.checked })
+                  }
+                  className="w-4 h-4 accent-[#FACC15]"
+                />
+                <span>Активен на витрине</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(editingProduct.isHit)}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, isHit: e.target.checked })
+                  }
+                  className="w-4 h-4 accent-[#FACC15]"
+                />
+                <span>Хит продаж</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(editingProduct.isNew)}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, isNew: e.target.checked })
+                  }
+                  className="w-4 h-4 accent-[#FACC15]"
+                />
+                <span>Новинка</span>
+              </label>
+            </div>
+
+            <div className="pt-3 border-t border-white/10 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setEditingProduct(null)}
+                className="px-4 h-10 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm font-medium text-white/75 hover:text-white cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-5 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+              >
+                {saving ? 'Сохранение...' : 'Сохранить'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Category Edit / Create Submodal */}
+      {authenticated && editingCategory && (
+        <div
+          className="fixed inset-0 z-[65] flex items-center justify-center p-4 bg-black/75"
+          onClick={() => setEditingCategory(null)}
+        >
+          <form
+            onSubmit={handleSaveCategory}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-[#171918] text-white border border-white/15 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-semibold text-[#FACC15]">
+                {isNewCategory ? 'Новая категория' : 'Редактировать категорию'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingCategory(null)}
+                className="p-1.5 rounded-lg text-white/65 hover:bg-white/10 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-4">
+              <div className="w-20 h-20 rounded-xl overflow-hidden bg-[#0C0D0D] border border-white/10 shrink-0">
+                <ResilientImage
+                  src={editingCategory.image || ''}
+                  alt={editingCategory.name || 'Фото'}
+                  className="w-full h-full object-cover"
+                />
+              </div>
+              <div className="flex-1 space-y-2">
+                <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white hover:border-[#FACC15] hover:text-[#FACC15] cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Загрузить обложку</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    onChange={handleCategoryPhotoUpload}
+                    className="hidden"
+                  />
+                </label>
+                <input
+                  type="text"
+                  value={editingCategory.image || ''}
+                  onChange={(e) =>
+                    setEditingCategory({ ...editingCategory, image: e.target.value })
+                  }
+                  className="w-full h-9 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs text-white focus:outline-none focus:border-[#FACC15]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-white/70 mb-1">Название</label>
+              <input
+                type="text"
+                required
+                value={editingCategory.name || ''}
+                onChange={(e) =>
+                  setEditingCategory({ ...editingCategory, name: e.target.value })
+                }
+                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-white/70 mb-1">
+                Описание для слайдера
+              </label>
+              <textarea
+                rows={2}
+                value={editingCategory.subtitle || ''}
+                onChange={(e) =>
+                  setEditingCategory({ ...editingCategory, subtitle: e.target.value })
+                }
+                className="w-full p-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-white/70 mb-1">
+                Порядок показа (слайд)
+              </label>
+              <input
+                type="number"
+                min={1}
+                value={editingCategory.order ?? 1}
+                onChange={(e) =>
+                  setEditingCategory({ ...editingCategory, order: Number(e.target.value) })
+                }
+                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+              />
+            </div>
+
+            <div className="pt-3 border-t border-white/10 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setEditingCategory(null)}
+                className="px-4 h-10 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm font-medium text-white/75 hover:text-white cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-5 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+              >
+                {saving ? 'Сохранение...' : 'Сохранить'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

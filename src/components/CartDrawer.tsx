@@ -1,0 +1,1064 @@
+import { useEffect, useState, FormEvent } from 'react';
+import {
+  X,
+  Plus,
+  Minus,
+  Trash2,
+  CheckCircle2,
+  ShoppingBag,
+  CreditCard,
+  Banknote,
+  Calendar,
+  Clock,
+  RotateCcw,
+} from 'lucide-react';
+import {
+  CartItem,
+  DELIVERY_TIME_SLOTS,
+  Order,
+  STORE_INFO,
+  formatPrice,
+  formatQuantity,
+  getCartItemUnitPrice,
+  getMoscowTimeInfo,
+  getNextThreeDeliveryDays,
+  getProductStep,
+} from '../types/store';
+import { CONSENT_PAGE_CONTENT, CONSENT_PAGE_TITLE } from '../data/legalTexts';
+import { ResilientImage } from './ResilientImage';
+import { CheckoutMapPicker } from './CheckoutMapPicker';
+import { OrderTrackerTimeline } from './OrderTrackerTimeline';
+
+interface CartDrawerProps {
+  isOpen: boolean;
+  onClose: () => void;
+  items: CartItem[];
+  liveOrders?: Order[];
+  finishingOrderId?: string | null;
+  defaultCustomerName?: string;
+  miniAppPlatform?: string;
+  miniAppUserId?: string;
+  miniAppUserHandle?: string;
+  onUpdateQuantity: (key: string, delta: number) => void;
+  onRemoveItem: (key: string) => void;
+  onClearCart: () => void;
+  onOrderCreated: (order: Order) => void;
+  onRepeatOrder?: (order: Order) => void;
+  onFinishTracking?: (orderId: string) => void;
+  onRefreshOrders?: () => void;
+}
+
+const CUSTOMER_PROFILE_KEY = 'piknik51_customer_profile_v1';
+
+interface SavedCustomerProfile {
+  customerName: string;
+  phone: string;
+  address: string;
+  apartment: string;
+}
+
+function loadSavedProfile(): SavedCustomerProfile {
+  try {
+    const raw = localStorage.getItem(CUSTOMER_PROFILE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SavedCustomerProfile>;
+      return {
+        customerName: typeof parsed.customerName === 'string' ? parsed.customerName : '',
+        phone: typeof parsed.phone === 'string' && parsed.phone.trim() ? parsed.phone : '+7',
+        address: typeof parsed.address === 'string' ? parsed.address : '',
+        apartment: typeof parsed.apartment === 'string' ? parsed.apartment : '',
+      };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return { customerName: '', phone: '+7', address: '', apartment: '' };
+}
+
+export function CartDrawer({
+  isOpen,
+  onClose,
+  items,
+  liveOrders = [],
+  finishingOrderId = null,
+  defaultCustomerName = '',
+  miniAppPlatform = '',
+  miniAppUserId = '',
+  miniAppUserHandle = '',
+  onUpdateQuantity,
+  onRemoveItem,
+  onClearCart,
+  onOrderCreated,
+  onRepeatOrder,
+  onFinishTracking,
+  onRefreshOrders,
+}: CartDrawerProps) {
+  const days = getNextThreeDeliveryDays();
+  const mskTime = getMoscowTimeInfo();
+  const initialProfile = loadSavedProfile();
+  const firstAvailableDay = days.find((d) => !d.disabled) || days[0];
+
+  const [step, setStep] = useState<'cart' | 'checkout' | 'confirmed'>('cart');
+  const [deliveryType, setDeliveryType] = useState<'delivery' | 'pickup'>('delivery');
+  const [address, setAddress] = useState(initialProfile.address);
+  const [apartment, setApartment] = useState(initialProfile.apartment);
+  const [deliveryDate, setDeliveryDate] = useState(firstAvailableDay.value);
+  const [deliverySlot, setDeliverySlot] = useState(DELIVERY_TIME_SLOTS[0]);
+  const [customerName, setCustomerName] = useState(
+    initialProfile.customerName || defaultCustomerName,
+  );
+  const [phone, setPhone] = useState(initialProfile.phone);
+  const [email, setEmail] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState<'card' | 'cash'>('card');
+  const [cashChange, setCashChange] = useState('');
+  const [comment, setComment] = useState('');
+  const [consentAccepted, setConsentAccepted] = useState(false);
+
+  const handlePhoneChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const val = e.target.value;
+    let digits = val.replace(/\D/g, '');
+    if (digits.startsWith('8')) {
+      digits = '7' + digits.slice(1);
+    } else if (digits.length > 0 && !digits.startsWith('7')) {
+      digits = '7' + digits;
+    }
+
+    let formatted = '+7';
+    if (digits.length > 1) {
+      const d = digits.slice(1, 11);
+      if (d.length > 0) formatted += ` (${d.slice(0, 3)}`;
+      if (d.length > 3) formatted += `) ${d.slice(3, 6)}`;
+      if (d.length > 6) formatted += `-${d.slice(6, 8)}`;
+      if (d.length > 8) formatted += `-${d.slice(8, 10)}`;
+    }
+    setPhone(formatted);
+  };
+
+  useEffect(() => {
+    try {
+      const prev = loadSavedProfile();
+      const isPickupAddr = STORE_INFO.addresses.some((a) => a.street === address);
+      const next: SavedCustomerProfile = {
+        customerName,
+        phone,
+        address: deliveryType === 'delivery' && !isPickupAddr ? address : prev.address,
+        apartment: deliveryType === 'delivery' ? apartment : prev.apartment,
+      };
+      localStorage.setItem(CUSTOMER_PROFILE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [customerName, phone, address, apartment, deliveryType]);
+
+  const [isConsentOpen, setIsConsentOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
+
+  const handleClose = () => {
+    if (step === 'confirmed') {
+      setStep('cart');
+    }
+    onClose();
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isConsentOpen) {
+        handleClose();
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, isConsentOpen, step, onClose]);
+
+  useEffect(() => {
+    if (items.length > 0 && step === 'confirmed') {
+      setStep('cart');
+    } else if (items.length === 0 && step === 'checkout') {
+      setStep('cart');
+    }
+  }, [items.length, step]);
+
+  useEffect(() => {
+    if (defaultCustomerName && !customerName.trim()) {
+      setCustomerName(defaultCustomerName);
+    }
+  }, [defaultCustomerName, customerName]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const currentDay = days.find((d) => d.value === deliveryDate);
+    if (!currentDay || currentDay.disabled) {
+      setDeliveryDate(firstAvailableDay.value);
+    }
+  }, [isOpen, mskTime.isAfter18, firstAvailableDay.value, deliveryDate, days]);
+
+  if (!isOpen) return null;
+
+  const subtotal = Math.round(
+    items.reduce((sum, item) => sum + getCartItemUnitPrice(item) * item.quantity, 0),
+  );
+  const isPickup = deliveryType === 'pickup';
+  const meetsMinOrder = isPickup || subtotal >= STORE_INFO.minDeliveryOrder;
+  const deliveryFee =
+    isPickup || subtotal >= STORE_INFO.freeDeliveryFrom ? 0 : STORE_INFO.deliveryFee;
+  const total = subtotal + deliveryFee;
+  const remainingForMin = Math.max(0, STORE_INFO.minDeliveryOrder - subtotal);
+  const remainingForFree = Math.max(0, STORE_INFO.freeDeliveryFrom - subtotal);
+
+  const handleCheckoutSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setFormError('');
+
+    if (!address.trim()) {
+      setFormError('Укажите адрес доставки на карте Кандалакши или выберите пункт самовывоза.');
+      return;
+    }
+    if (!customerName.trim()) {
+      setFormError('Укажите ФИО получателя.');
+      return;
+    }
+    if (phone.replace(/\D/g, '').length < 11) {
+      setFormError('Введите корректный номер телефона (например, +7 (911) 000-00-00).');
+      return;
+    }
+    if (!consentAccepted) {
+      setFormError('Необходимо отметить согласие на обработку персональных данных.');
+      return;
+    }
+
+    const normalizedAddress =
+      deliveryType === 'delivery' && !address.toLowerCase().includes('кандалакша')
+        ? `г. Кандалакша, ${address.trim()}`
+        : address.trim();
+
+    setSubmitting(true);
+    try {
+      const selectedDayObj = days.find((d) => d.value === deliveryDate) || days[0];
+      const res = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: customerName.trim(),
+          phone: phone.trim(),
+          email: email.trim(),
+          deliveryType,
+          city: 'Кандалакша',
+          address: normalizedAddress,
+          apartment: apartment.trim(),
+          deliveryDate: selectedDayObj.label,
+          deliverySlot,
+          paymentMethod,
+          cashChange: paymentMethod === 'cash' ? cashChange.trim() : '',
+          comment: comment.trim(),
+          consentAccepted: true,
+          items: items.map((i) => ({
+            productId: i.product.id,
+            name: i.product.name,
+            price: getCartItemUnitPrice(i),
+            unit: i.product.unit,
+            quantity: i.quantity,
+            image: i.product.image,
+            ...(i.variantId ? { variantId: i.variantId, variantLabel: i.variantLabel } : {}),
+          })),
+          subtotal,
+          deliveryFee,
+          total,
+          sourcePlatform: miniAppPlatform || 'web',
+          customerTelegramChatId: miniAppPlatform === 'telegram' ? miniAppUserId : undefined,
+          customerMaxChatId: miniAppPlatform === 'max' ? miniAppUserId : undefined,
+          customerUsername: miniAppUserHandle || undefined,
+        }),
+      });
+
+      if (!res.ok) {
+        const errData = (await res.json()) as { error?: string };
+        setFormError(errData.error || 'Не удалось оформить заказ. Попробуйте ещё раз.');
+        setSubmitting(false);
+        return;
+      }
+
+      const createdOrder = (await res.json()) as Order;
+      setConfirmedOrder(createdOrder);
+      onOrderCreated(createdOrder);
+      onClearCart();
+      setStep('confirmed');
+    } catch {
+      setFormError('Ошибка соединения с сервером. Попробуйте ещё раз.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <>
+      <div
+        className="fixed inset-0 z-50 flex justify-end bg-black/75 backdrop-blur-[2px]"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Корзина и оформление заказа"
+        onClick={handleClose}
+      >
+        <div
+          className={`bg-[#121313] text-white w-full ${
+            step === 'checkout' ? 'max-w-xl' : 'max-w-lg'
+          } h-full flex flex-col border-l border-white/15 shadow-2xl transition-all`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {/* Header */}
+          <div className="px-4 sm:px-6 py-4 border-b border-white/10 flex items-center justify-between gap-2 sm:gap-4 bg-[#0C0D0D]">
+            <h2 className="font-display text-lg sm:text-xl font-semibold text-white truncate">
+              {step === 'cart' && 'Корзина'}
+              {step === 'checkout' && 'Оформление заказа'}
+              {step === 'confirmed' && 'Заказ оформлен'}
+            </h2>
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              {step === 'cart' && items.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearCart}
+                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 min-h-[36px] rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white/75 hover:text-red-400 hover:border-red-400/50 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden xs:inline sm:inline">Очистить корзину</span>
+                  <span className="sm:hidden">Очистить</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleClose}
+                aria-label="Закрыть корзину"
+                className="w-10 h-10 -mr-2 flex items-center justify-center rounded-lg text-white/70 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Body */}
+          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5">
+            {step === 'confirmed' && confirmedOrder ? (
+              (() => {
+                const liveConfirmedOrder =
+                  liveOrders.find((o) => o.id === confirmedOrder.id) || confirmedOrder;
+                return (
+              <div className="py-4 space-y-4">
+                <div className="flex items-center gap-3 text-[#FACC15]">
+                  <CheckCircle2 className="w-8 h-8 shrink-0" strokeWidth={1.75} />
+                  <div>
+                    <div className="text-lg font-semibold text-white tabular-nums">
+                      Заказ {liveConfirmedOrder.orderNumber} принят
+                    </div>
+                    <div className="text-xs text-white/65">
+                      Сохранён в вашей истории заказов · статус обновляется автоматически
+                    </div>
+                  </div>
+                </div>
+
+                <OrderTrackerTimeline
+                  order={liveConfirmedOrder}
+                  finishing={finishingOrderId === liveConfirmedOrder.id}
+                  onFinishTracking={onFinishTracking}
+                  onRefresh={onRefreshOrders}
+                />
+
+                <div className="bg-[#171918] border border-white/10 rounded-xl p-4 space-y-2.5 text-sm">
+                  <div className="flex justify-between gap-4">
+                    <span className="text-white/60">Получатель</span>
+                    <span className="font-medium text-white text-right">
+                      {liveConfirmedOrder.customerName}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <span className="text-white/60">Телефон</span>
+                    <span className="font-medium text-white tabular-nums">
+                      {liveConfirmedOrder.phone}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <span className="text-white/60">
+                      {liveConfirmedOrder.deliveryType === 'pickup' ? 'Самовывоз' : 'Адрес'}
+                    </span>
+                    <span className="font-medium text-white text-right">
+                      {liveConfirmedOrder.address}
+                      {liveConfirmedOrder.apartment ? `, ${liveConfirmedOrder.apartment}` : ''}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <span className="text-white/60">Дата и время</span>
+                    <span className="font-medium text-white text-right tabular-nums">
+                      {liveConfirmedOrder.deliveryDate} · {liveConfirmedOrder.deliverySlot}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <span className="text-white/60">Оплата</span>
+                    <span className="font-medium text-[#FACC15]">
+                      {liveConfirmedOrder.paymentMethod === 'card'
+                        ? 'Картой при получении'
+                        : `Наличными при получении${liveConfirmedOrder.cashChange ? ` (сдача с ${liveConfirmedOrder.cashChange})` : ''}`}
+                    </span>
+                  </div>
+
+                  <div className="pt-2.5 border-t border-white/10 space-y-1.5 text-xs text-white/75">
+                    {liveConfirmedOrder.items.map((it) => (
+                      <div
+                        key={`${it.productId}_${it.variantId || 'base'}`}
+                        className="flex justify-between gap-2"
+                      >
+                        <span>
+                          {it.name}
+                          {it.variantLabel ? ` (${it.variantLabel})` : ''} ×{' '}
+                          {formatQuantity(it.quantity, it.unit)}
+                        </span>
+                        <span className="tabular-nums font-medium text-white">
+                          {formatPrice(Math.round(it.price * it.quantity))}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="pt-2.5 border-t border-white/10 flex justify-between items-baseline">
+                    <span className="font-semibold text-white">Итого</span>
+                    <span className="text-lg font-semibold text-[#FACC15] tabular-nums">
+                      {formatPrice(liveConfirmedOrder.total)}
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleClose}
+                  className="w-full h-11 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] transition-colors cursor-pointer"
+                >
+                  Вернуться в магазин
+                </button>
+              </div>
+                );
+              })()
+            ) : items.length === 0 ? (
+              <div className="space-y-6 py-4">
+                <div className="flex flex-col items-center justify-center text-center py-6 px-4 rounded-2xl border border-white/10 bg-[#171918]">
+                  <ShoppingBag className="w-9 h-9 text-[#FACC15]/75 mb-2.5" strokeWidth={1.5} />
+                  <p className="text-base font-medium text-white">Корзина пока пуста</p>
+                  <p className="text-xs sm:text-sm text-white/65 mt-1 max-w-[280px]">
+                    Добавьте свежее мясо, северную рыбу или пельмени из каталога
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleClose}
+                    className="mt-4 px-5 py-2.5 min-h-[40px] rounded-lg bg-[#FACC15] text-[#0C0D0D] text-xs sm:text-sm font-semibold hover:bg-[#EAB308] transition-colors cursor-pointer"
+                  >
+                    Перейти в каталог
+                  </button>
+                </div>
+
+                {liveOrders.length > 0 && (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-white">История заказов</h3>
+                      <span className="text-xs text-white/55 tabular-nums">
+                        Всего: {liveOrders.length}
+                      </span>
+                    </div>
+
+                    <div className="space-y-3">
+                      {liveOrders.map((order) => {
+                        const createdLabel = new Intl.DateTimeFormat('ru-RU', {
+                          day: 'numeric',
+                          month: 'short',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        }).format(new Date(order.createdAt));
+
+                        return (
+                          <div
+                            key={order.id}
+                            className="border border-white/10 rounded-xl p-4 bg-[#171918] space-y-3"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="text-xs sm:text-sm font-semibold text-white tabular-nums">
+                                Заказ {order.orderNumber}{' '}
+                                <span className="font-normal text-white/55">· {createdLabel}</span>
+                              </div>
+                              <span className="text-xs font-semibold text-[#FACC15]">
+                                {order.status}
+                              </span>
+                            </div>
+
+                            {!order.trackingFinished && (
+                              <OrderTrackerTimeline
+                                order={order}
+                                compact
+                                finishing={finishingOrderId === order.id}
+                                onFinishTracking={onFinishTracking}
+                                onRefresh={onRefreshOrders}
+                              />
+                            )}
+
+                            <div className="text-xs text-white/65 space-y-0.5">
+                              <div>
+                                {order.deliveryType === 'pickup' ? 'Самовывоз' : 'Доставка'}:{' '}
+                                <span className="text-white">{order.address}</span>
+                                {order.apartment ? `, ${order.apartment}` : ''}
+                              </div>
+                              <div>
+                                Слот:{' '}
+                                <span className="text-white tabular-nums">
+                                  {order.deliveryDate} · {order.deliverySlot}
+                                </span>{' '}
+                                <span aria-hidden="true">·</span> Оплата:{' '}
+                                <span className="text-white">
+                                  {order.paymentMethod === 'card'
+                                    ? 'Картой'
+                                    : `Наличными${order.cashChange ? ` (сдача с ${order.cashChange})` : ''}`}
+                                </span>
+                              </div>
+                            </div>
+
+                            <ul className="pt-2 border-t border-white/10 space-y-1 text-xs text-white/80">
+                              {order.items.map((item) => (
+                                <li
+                                  key={`${item.productId}_${item.variantId || 'base'}`}
+                                  className="flex justify-between gap-2"
+                                >
+                                  <span>
+                                    {item.name}
+                                    {item.variantLabel ? ` (${item.variantLabel})` : ''} ×{' '}
+                                    {formatQuantity(item.quantity, item.unit)}
+                                  </span>
+                                  <span className="tabular-nums font-medium text-white shrink-0">
+                                    {formatPrice(Math.round(item.price * item.quantity))}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+
+                            <div className="pt-2.5 border-t border-white/10 flex items-center justify-between gap-3">
+                              <div className="text-sm font-semibold text-[#FACC15] tabular-nums">
+                                Итого: {formatPrice(order.total)}
+                              </div>
+                              {onRepeatOrder && (
+                                <button
+                                  type="button"
+                                  onClick={() => onRepeatOrder(order)}
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[36px] rounded-lg bg-[#FACC15] text-[#0C0D0D] text-xs font-semibold hover:bg-[#EAB308] transition-colors cursor-pointer whitespace-nowrap"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  <span>Повторить</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : step === 'cart' ? (
+              <div className="space-y-4">
+                <div className="p-3.5 rounded-xl bg-[#171918] border border-white/10">
+                  <div className="flex items-center justify-between text-xs font-medium text-white mb-2">
+                    {remainingForMin > 0 ? (
+                      <span>
+                        До мин. доставки (1 000 ₽) осталось{' '}
+                        <strong className="tabular-nums text-[#FACC15]">
+                          {formatPrice(remainingForMin)}
+                        </strong>
+                      </span>
+                    ) : remainingForFree > 0 ? (
+                      <span>
+                        До бесплатной доставки (1 500 ₽) осталось{' '}
+                        <strong className="tabular-nums text-[#FACC15]">
+                          {formatPrice(remainingForFree)}
+                        </strong>
+                      </span>
+                    ) : (
+                      <span className="text-[#FACC15] font-semibold">
+                        Доступна бесплатная доставка по городу
+                      </span>
+                    )}
+                    <span className="text-white/60 tabular-nums">
+                      {Math.min(100, Math.round((subtotal / STORE_INFO.freeDeliveryFrom) * 100))}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 bg-white/10 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-[#FACC15] transition-all duration-300"
+                      style={{
+                        width: `${Math.min(100, (subtotal / STORE_INFO.freeDeliveryFrom) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-white/60 mt-2">
+                    Доставка по городу — 200 ₽ (бесплатно от 1 500 ₽) · Самовывоз от любой суммы
+                  </p>
+                </div>
+
+                <ul className="divide-y divide-white/10">
+                  {items.map((item) => {
+                    const qtyStep = getProductStep(item.product);
+                    const unitPrice = getCartItemUnitPrice(item);
+                    return (
+                      <li key={item.key} className="py-4 flex gap-3.5">
+                        <div className="w-16 h-16 rounded-lg bg-[#0C0D0D] overflow-hidden shrink-0 border border-white/10">
+                          <ResilientImage
+                            src={item.product.image}
+                            alt={item.product.name}
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <h3 className="text-sm font-semibold text-white leading-snug truncate">
+                                {item.product.name}
+                              </h3>
+                              {item.variantLabel && (
+                                <span className="inline-block text-[11px] font-medium text-[#FACC15] mt-0.5">
+                                  Вариант: {item.variantLabel}
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => onRemoveItem(item.key)}
+                              aria-label={`Удалить ${item.product.name}`}
+                              className="p-1 text-white/50 hover:text-red-400 transition-colors cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+
+                          <div className="text-xs text-white/60 mt-0.5 tabular-nums">
+                            {formatPrice(unitPrice)} / {item.product.unit}
+                          </div>
+
+                          <div className="flex items-center justify-between mt-3">
+                            <div className="inline-flex items-center border border-white/15 rounded-lg bg-[#171918]">
+                              <button
+                                type="button"
+                                onClick={() => onUpdateQuantity(item.key, -qtyStep)}
+                                aria-label="Уменьшить количество"
+                                className="w-8 h-8 flex items-center justify-center text-white hover:text-[#FACC15] rounded-l-lg cursor-pointer"
+                              >
+                                <Minus className="w-3.5 h-3.5" />
+                              </button>
+                              <span className="min-w-[52px] px-1 text-center text-xs font-semibold tabular-nums text-white">
+                                {formatQuantity(item.quantity, item.product.unit)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onUpdateQuantity(item.key, qtyStep)}
+                                aria-label="Увеличить количество"
+                                className="w-8 h-8 flex items-center justify-center text-white hover:text-[#FACC15] rounded-r-lg cursor-pointer"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            <span className="text-sm font-semibold text-[#FACC15] tabular-nums">
+                              {formatPrice(Math.round(unitPrice * item.quantity))}
+                            </span>
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ) : (
+              /* Checkout Form with map immediately visible at top */
+              <form id="checkout-form" onSubmit={handleCheckoutSubmit} className="space-y-5">
+                <CheckoutMapPicker
+                  deliveryType={deliveryType}
+                  address={address}
+                  apartment={apartment}
+                  onChangeDeliveryType={setDeliveryType}
+                  onChangeAddress={(val) => {
+                    setAddress(val);
+                    setFormError('');
+                  }}
+                  onChangeApartment={setApartment}
+                />
+
+                {!meetsMinOrder && (
+                  <div className="p-3 rounded-xl bg-[#FACC15]/15 border border-[#FACC15]/40 text-xs text-[#FACC15]">
+                    Минимальная сумма доставки —{' '}
+                    <strong className="tabular-nums">1 000 ₽</strong>. Добавьте товары или
+                    переключитесь на «Самовывоз» на карте выше.
+                  </div>
+                )}
+
+                {/* Delivery Day (3 days ahead) */}
+                <div className="space-y-2">
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-white/75">
+                    <Calendar className="w-3.5 h-3.5 text-[#FACC15]" />
+                    <span>День {isPickup ? 'получения' : 'доставки'}</span>
+                  </span>
+                  {mskTime.isAfter18 && (
+                    <div className="p-2.5 rounded-lg bg-[#FACC15]/10 border border-[#FACC15]/35 text-[11px] text-[#FACC15] leading-relaxed">
+                      После 18:00 МСК приём заказов на сегодня завершён — выберите доставку на завтра или другой день.
+                    </div>
+                  )}
+                  <div className="grid grid-cols-3 gap-2">
+                    {days.map((day) => {
+                      const active = deliveryDate === day.value;
+                      return (
+                        <button
+                          key={day.value}
+                          type="button"
+                          disabled={day.disabled}
+                          onClick={() => !day.disabled && setDeliveryDate(day.value)}
+                          className={`px-2.5 py-2.5 rounded-lg border text-xs font-medium text-center transition-colors ${
+                            day.disabled
+                              ? 'border-white/10 bg-[#121313] text-white/30 cursor-not-allowed opacity-60'
+                              : active
+                                ? 'border-[#FACC15] bg-[#FACC15] text-[#0C0D0D] font-semibold cursor-pointer'
+                                : 'border-white/15 bg-[#171918] text-white/80 hover:border-white/30 cursor-pointer'
+                          }`}
+                        >
+                          <div className="truncate">{day.label.split(',')[0]}</div>
+                          <div
+                            className={`text-[11px] mt-0.5 tabular-nums ${
+                              day.disabled
+                                ? 'text-white/25'
+                                : active
+                                  ? 'text-[#0C0D0D]/80'
+                                  : 'text-white/55'
+                            }`}
+                          >
+                            {day.disabled ? 'после 18:00' : day.subLabel}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Delivery Time Slot (10:30 to 18:30) */}
+                <div>
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-white/75 mb-2">
+                    <Clock className="w-3.5 h-3.5 text-[#FACC15]" />
+                    <span>Интервал времени (с 10:30 до 18:30)</span>
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    {DELIVERY_TIME_SLOTS.map((slot) => {
+                      const active = deliverySlot === slot;
+                      return (
+                        <button
+                          key={slot}
+                          type="button"
+                          onClick={() => setDeliverySlot(slot)}
+                          className={`h-10 px-3 rounded-lg border text-xs font-medium tabular-nums transition-colors cursor-pointer ${
+                            active
+                              ? 'border-[#FACC15] bg-[#FACC15] text-[#0C0D0D] font-semibold'
+                              : 'border-white/15 bg-[#171918] text-white hover:border-white/30'
+                          }`}
+                        >
+                          {slot}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Customer Info */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="customer-name"
+                      className="block text-xs font-medium text-white/75 mb-1.5"
+                    >
+                      ФИО
+                    </label>
+                    <input
+                      id="customer-name"
+                      type="text"
+                      required
+                      value={customerName}
+                      onChange={(e) => setCustomerName(e.target.value)}
+                      placeholder="Иванов Алексей"
+                      className="w-full h-11 px-3.5 rounded-lg border border-white/15 bg-[#171918] text-sm text-white placeholder:text-white/40 focus:outline-none focus:border-[#FACC15]"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="customer-phone"
+                      className="block text-xs font-medium text-white/75 mb-1.5"
+                    >
+                      Контактный телефон
+                    </label>
+                    <input
+                      id="customer-phone"
+                      type="tel"
+                      required
+                      value={phone}
+                      onFocus={() => {
+                        if (!phone.trim()) setPhone('+7');
+                      }}
+                      onChange={handlePhoneChange}
+                      placeholder="+7 (911) 000-00-00"
+                      className="w-full h-11 px-3.5 rounded-lg border border-white/15 bg-[#171918] text-sm text-white placeholder:text-white/40 tabular-nums focus:outline-none focus:border-[#FACC15]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="customer-email"
+                    className="block text-xs font-medium text-white/75 mb-1.5"
+                  >
+                    Электронная почта (по желанию)
+                  </label>
+                  <input
+                    id="customer-email"
+                    type="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="name@example.ru"
+                    className="w-full h-11 px-3.5 rounded-lg border border-white/15 bg-[#171918] text-sm text-white placeholder:text-white/40 focus:outline-none focus:border-[#FACC15]"
+                  />
+                </div>
+
+                {/* Payment Methods: Strictly Card or Cash upon receipt */}
+                <div>
+                  <span className="block text-xs font-medium text-white/75 mb-2">
+                    Оплата при получении
+                  </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setPaymentMethod('card')}
+                      className={`h-11 px-3 rounded-lg border text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                        paymentMethod === 'card'
+                          ? 'border-[#FACC15] bg-[#FACC15] text-[#0C0D0D] font-semibold'
+                          : 'border-white/15 bg-[#171918] text-white hover:border-white/30'
+                      }`}
+                    >
+                      <CreditCard className="w-4 h-4 shrink-0" />
+                      <span>Картой при получении</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPaymentMethod('cash')}
+                      className={`h-11 px-3 rounded-lg border text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                        paymentMethod === 'cash'
+                          ? 'border-[#FACC15] bg-[#FACC15] text-[#0C0D0D] font-semibold'
+                          : 'border-white/15 bg-[#171918] text-white hover:border-white/30'
+                      }`}
+                    >
+                      <Banknote className="w-4 h-4 shrink-0" />
+                      <span>Наличными при получении</span>
+                    </button>
+                  </div>
+                  {paymentMethod === 'cash' && (
+                    <div className="mt-3 p-3 rounded-xl border border-white/15 bg-[#171918] space-y-1.5 animate-fadeIn">
+                      <label
+                        htmlFor="cash-change"
+                        className="block text-xs font-medium text-white/80"
+                      >
+                        Сдача с какой суммы требуется? (необязательно)
+                      </label>
+                      <input
+                        id="cash-change"
+                        type="text"
+                        value={cashChange}
+                        onChange={(e) => setCashChange(e.target.value)}
+                        placeholder="Напр. 2000 или без сдачи"
+                        className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs sm:text-sm text-white placeholder:text-white/40 tabular-nums focus:outline-none focus:border-[#FACC15]"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="customer-comment"
+                    className="block text-xs font-medium text-white/75 mb-1.5"
+                  >
+                    Комментарий (по желанию)
+                  </label>
+                  <textarea
+                    id="customer-comment"
+                    rows={2}
+                    value={comment}
+                    onChange={(e) => setComment(e.target.value)}
+                    placeholder="Пожелания по заказу или домофон"
+                    className="w-full p-3 rounded-lg border border-white/15 bg-[#171918] text-sm text-white placeholder:text-white/40 focus:outline-none focus:border-[#FACC15]"
+                  />
+                </div>
+
+                {/* Required Consent Checkbox with link to exclusive Consent Page */}
+                <label className="flex items-start gap-2.5 cursor-pointer select-none pt-1">
+                  <input
+                    type="checkbox"
+                    checked={consentAccepted}
+                    onChange={(e) => setConsentAccepted(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 rounded border-white/30 accent-[#FACC15] cursor-pointer shrink-0"
+                  />
+                  <span className="text-xs text-white/75 leading-relaxed">
+                    Я даю{' '}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setIsConsentOpen(true);
+                      }}
+                      className="text-[#FACC15] font-semibold underline underline-offset-2 hover:text-white cursor-pointer"
+                    >
+                      согласие на обработку персональных данных
+                    </button>{' '}
+                    для оформления и доставки заказа.
+                  </span>
+                </label>
+
+                {formError && (
+                  <p className="text-xs text-red-400 font-medium" role="alert">
+                    {formError}
+                  </p>
+                )}
+              </form>
+            )}
+          </div>
+
+          {/* Footer */}
+          {items.length > 0 && step !== 'confirmed' && (
+            <div className="px-4 sm:px-6 py-4 border-t border-white/10 bg-[#0C0D0D] space-y-3">
+              <div className="space-y-1 text-sm">
+                <div className="flex justify-between text-white/70">
+                  <span>Позиций в корзине ({items.length})</span>
+                  <span className="tabular-nums text-white">{formatPrice(subtotal)}</span>
+                </div>
+                {step === 'checkout' && (
+                  <div className="flex justify-between text-white/70">
+                    <span>{isPickup ? 'Самовывоз' : 'Доставка'}</span>
+                    <span className="tabular-nums text-white">
+                      {deliveryFee === 0 ? 'Бесплатно' : formatPrice(deliveryFee)}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between text-base font-semibold text-white pt-1">
+                  <span>Итого</span>
+                  <span className="tabular-nums text-[#FACC15]">
+                    {formatPrice(step === 'checkout' ? total : subtotal)}
+                  </span>
+                </div>
+              </div>
+
+              {step === 'cart' ? (
+                <button
+                  type="button"
+                  onClick={() => setStep('checkout')}
+                  className="w-full h-11 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] transition-colors cursor-pointer"
+                >
+                  Перейти к оформлению
+                </button>
+              ) : (
+                <div className="flex gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setStep('cart')}
+                    className="h-11 px-4 rounded-lg border border-white/15 bg-[#171918] text-sm font-medium text-white hover:border-white/30 transition-colors cursor-pointer"
+                  >
+                    Назад
+                  </button>
+                  <button
+                    type="submit"
+                    form="checkout-form"
+                    disabled={!meetsMinOrder || submitting}
+                    className="flex-1 h-11 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    {submitting ? 'Оформляем...' : 'Оформить заказ'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Exclusive Consent Page — ONLY reachable from Checkout */}
+      {isConsentOpen && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/80 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="consent-modal-title"
+          onClick={() => setIsConsentOpen(false)}
+        >
+          <div
+            className="bg-[#171918] text-white border border-white/15 rounded-2xl max-w-xl w-full max-h-[85vh] flex flex-col shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-white/10 flex items-center justify-between gap-4">
+              <h2
+                id="consent-modal-title"
+                className="font-display text-lg font-semibold text-[#FACC15]"
+              >
+                {CONSENT_PAGE_TITLE}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setIsConsentOpen(false)}
+                aria-label="Закрыть документ"
+                className="w-9 h-9 flex items-center justify-center rounded-lg text-white/70 hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-4 text-sm text-white/80 leading-relaxed">
+              <p className="font-medium text-white">{CONSENT_PAGE_CONTENT.intro}</p>
+
+              <ul className="list-disc pl-5 space-y-1">
+                {CONSENT_PAGE_CONTENT.fields.map((field) => (
+                  <li key={field}>{field}</li>
+                ))}
+              </ul>
+
+              <div>
+                <p className="font-semibold text-[#FACC15] mb-1.5">
+                  {CONSENT_PAGE_CONTENT.purposesTitle}
+                </p>
+                <ul className="list-disc pl-5 space-y-1">
+                  {CONSENT_PAGE_CONTENT.purposes.map((purpose) => (
+                    <li key={purpose}>{purpose}</li>
+                  ))}
+                </ul>
+              </div>
+
+              <div>
+                <p className="font-semibold text-[#FACC15] mb-1.5">
+                  {CONSENT_PAGE_CONTENT.revocationTitle}
+                </p>
+                <ul className="list-disc pl-5 space-y-1">
+                  {CONSENT_PAGE_CONTENT.revocationMethods.map((method) => (
+                    <li key={method}>{method}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+
+            <div className="px-6 py-4 border-t border-white/10 bg-[#0C0D0D] flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setConsentAccepted(true);
+                  setIsConsentOpen(false);
+                }}
+                className="px-5 py-2.5 min-h-[40px] rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] transition-colors cursor-pointer"
+              >
+                Принять и закрыть
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

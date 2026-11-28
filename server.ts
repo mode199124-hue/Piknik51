@@ -1,0 +1,2081 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+const DATA_DIR = path.resolve(__dirname, 'data');
+const STORE_PATH = path.join(DATA_DIR, 'store.json');
+const SEED_PATH = path.join(DATA_DIR, 'seedStore.json');
+const AUTH_PATH = path.join(DATA_DIR, 'auth.json');
+const UPLOADS_DIR = path.resolve(__dirname, 'public', 'uploads');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+export interface CategoryRecord {
+  id: string;
+  name: string;
+  subtitle: string;
+  image: string;
+  order: number;
+}
+
+export interface ProductVariantRecord {
+  id: string;
+  label: string;
+  price: number;
+}
+
+export interface ProductRecord {
+  id: string;
+  name: string;
+  categoryId: string;
+  categoryName: string;
+  subcategory?: string;
+  price: number;
+  unit: string;
+  minOrder: number;
+  description: string;
+  image: string;
+  tag?: string;
+  isHit?: boolean;
+  isNew?: boolean;
+  inStock: boolean;
+  popularScore: number;
+  variants?: ProductVariantRecord[];
+}
+
+export interface OrderItemRecord {
+  productId: string;
+  name: string;
+  price: number;
+  unit: string;
+  quantity: number;
+  image: string;
+  variantId?: string;
+  variantLabel?: string;
+}
+
+export type OrderStatus =
+  | 'Новый'
+  | 'Принят'
+  | 'В сборке'
+  | 'В доставке'
+  | 'Доставляется'
+  | 'Выполнен'
+  | 'Отменён';
+
+export interface TelegramMessageRef {
+  chatId: string;
+  messageId: number;
+}
+
+export interface OrderRecord {
+  id: string;
+  orderNumber: string;
+  createdAt: string;
+  statusUpdatedAt?: string;
+  customerName: string;
+  phone: string;
+  email?: string;
+  deliveryType: 'delivery' | 'pickup';
+  city: string;
+  address: string;
+  apartment?: string;
+  deliveryDate: string;
+  deliverySlot: string;
+  paymentMethod: 'card' | 'cash';
+  cashChange?: string;
+  comment?: string;
+  consentAccepted: boolean;
+  items: OrderItemRecord[];
+  subtotal: number;
+  deliveryFee: number;
+  total: number;
+  status: OrderStatus;
+  trackingFinished?: boolean;
+  trackingFinishedAt?: string;
+  viewToken?: string;
+  telegramMessages?: TelegramMessageRef[];
+  sourcePlatform?: 'telegram' | 'max' | 'web';
+  customerTelegramChatId?: string;
+  customerMaxChatId?: string;
+  customerUsername?: string;
+}
+
+interface AuthConfig {
+  sessionSecret: string;
+  passwordSalt?: string;
+  passwordHash?: string;
+}
+
+function loadAuthConfig(): AuthConfig {
+  if (fs.existsSync(AUTH_PATH)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(AUTH_PATH, 'utf-8')) as Partial<AuthConfig>;
+      if (parsed.sessionSecret) {
+        return {
+          sessionSecret: parsed.sessionSecret,
+          passwordSalt: parsed.passwordSalt,
+          passwordHash: parsed.passwordHash,
+        };
+      }
+    } catch {
+      // Regenerate below
+    }
+  }
+  const initial: AuthConfig = {
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
+  };
+  fs.writeFileSync(AUTH_PATH, JSON.stringify(initial, null, 2), 'utf-8');
+  return initial;
+}
+
+function saveAuthConfig(cfg: AuthConfig): void {
+  fs.writeFileSync(AUTH_PATH, JSON.stringify(cfg, null, 2), 'utf-8');
+}
+
+function getSessionSecret(): string {
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  if (envSecret) return envSecret;
+  return loadAuthConfig().sessionSecret;
+}
+
+function isAdminPasswordConfigured(): boolean {
+  if (process.env.ADMIN_PASSWORD?.trim()) return true;
+  const auth = loadAuthConfig();
+  return Boolean(auth.passwordHash && auth.passwordSalt);
+}
+
+function hashPasswordScrypt(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function safeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function verifyAdminPassword(candidate: string): boolean {
+  const envPassword = process.env.ADMIN_PASSWORD?.trim();
+  if (envPassword) {
+    const hashCandidate = crypto.createHash('sha256').update(candidate).digest('hex');
+    const hashExpected = crypto.createHash('sha256').update(envPassword).digest('hex');
+    return safeEqualString(hashCandidate, hashExpected);
+  }
+  const auth = loadAuthConfig();
+  if (!auth.passwordHash || !auth.passwordSalt) return false;
+  const derived = hashPasswordScrypt(candidate, auth.passwordSalt);
+  return safeEqualString(derived, auth.passwordHash);
+}
+
+const ADMIN_COOKIE_NAME = 'piknik_admin_session';
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header) return {};
+  const result: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+function createSignedSessionToken(): string {
+  const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
+  const payload = `admin.${expiresAt}.${crypto.randomBytes(8).toString('hex')}`;
+  const sig = crypto.createHmac('sha256', getSessionSecret()).update(payload).digest('hex');
+  return `${payload}.${sig}`;
+}
+
+function verifySignedSessionToken(token: string | undefined): boolean {
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 4 || parts[0] !== 'admin') return false;
+  const expiresAt = Number(parts[1]);
+  if (!Number.isFinite(expiresAt) || Date.now() > expiresAt) return false;
+  const payload = `${parts[0]}.${parts[1]}.${parts[2]}`;
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(payload)
+    .digest('hex');
+  return safeEqualString(parts[3], expectedSig);
+}
+
+function isAdminRequest(req: Request): boolean {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const bearerToken = authHeader.slice(7).trim();
+    if (verifySignedSessionToken(bearerToken)) return true;
+  }
+  const cookies = parseCookies(req);
+  return verifySignedSessionToken(cookies[ADMIN_COOKIE_NAME]);
+}
+
+function setAdminSessionCookie(req: Request, res: Response): string {
+  const token = createSignedSessionToken();
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  const isHttps = req.secure || forwardedProto.includes('https');
+  const parts = [
+    `${ADMIN_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${7 * 24 * 60 * 60}`,
+    isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax',
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+  return token;
+}
+
+function clearAdminSessionCookie(req: Request, res: Response): void {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  const isHttps = req.secure || forwardedProto.includes('https');
+  const parts = [
+    `${ADMIN_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax',
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (!isAdminRequest(req)) {
+    res.status(401).json({ error: 'Требуется вход владельца магазина' });
+    return;
+  }
+  next();
+}
+
+export interface StoreSettingsRecord {
+  announcementEnabled: boolean;
+  announcementText: string;
+  announcementLinkText: string;
+  announcementLinkUrl: string;
+}
+
+const DEFAULT_SETTINGS: StoreSettingsRecord = {
+  announcementEnabled: false,
+  announcementText: '🔥 Горячие пельмени, бургеры, хот-доги и шаурма с доставкой в Кандалакше!',
+  announcementLinkText: 'Перейти на edaknd.ru',
+  announcementLinkUrl: 'https://edaknd.ru',
+};
+
+interface StoreDatabase {
+  categories: CategoryRecord[];
+  products: ProductRecord[];
+  orders: OrderRecord[];
+  settings?: StoreSettingsRecord;
+  telegramUpdateOffset?: number;
+  lastDailyReportDate?: string;
+  phoneToTelegramChat?: Record<string, string>;
+  phoneToMaxChat?: Record<string, string>;
+}
+
+function normalizeSettings(raw?: Partial<StoreSettingsRecord>): StoreSettingsRecord {
+  return {
+    announcementEnabled: raw?.announcementEnabled === true,
+    announcementText:
+      typeof raw?.announcementText === 'string' && raw.announcementText.trim()
+        ? raw.announcementText.trim()
+        : DEFAULT_SETTINGS.announcementText,
+    announcementLinkText:
+      typeof raw?.announcementLinkText === 'string' && raw.announcementLinkText.trim()
+        ? raw.announcementLinkText.trim()
+        : DEFAULT_SETTINGS.announcementLinkText,
+    announcementLinkUrl:
+      typeof raw?.announcementLinkUrl === 'string' && raw.announcementLinkUrl.trim()
+        ? raw.announcementLinkUrl.trim()
+        : DEFAULT_SETTINGS.announcementLinkUrl,
+  };
+}
+
+function loadStore(): StoreDatabase {
+  if (fs.existsSync(STORE_PATH)) {
+    try {
+      const raw = fs.readFileSync(STORE_PATH, 'utf-8');
+      const parsed = JSON.parse(raw) as StoreDatabase;
+      if (Array.isArray(parsed.categories) && Array.isArray(parsed.products)) {
+        return {
+          categories: parsed.categories,
+          products: parsed.products.map((p) => ({
+            ...p,
+            minOrder: typeof p.minOrder === 'number' && p.minOrder > 0 ? p.minOrder : p.unit === 'кг' ? 0.5 : 1,
+          })),
+          orders: Array.isArray(parsed.orders) ? parsed.orders : [],
+          settings: normalizeSettings(parsed.settings),
+          phoneToTelegramChat: parsed.phoneToTelegramChat || {},
+          phoneToMaxChat: parsed.phoneToMaxChat || {},
+          ...(typeof parsed.telegramUpdateOffset === 'number'
+            ? { telegramUpdateOffset: parsed.telegramUpdateOffset }
+            : {}),
+          ...(typeof parsed.lastDailyReportDate === 'string'
+            ? { lastDailyReportDate: parsed.lastDailyReportDate }
+            : {}),
+        };
+      }
+    } catch {
+      // Fall through to seed
+    }
+  }
+
+  if (fs.existsSync(SEED_PATH)) {
+    const seedRaw = fs.readFileSync(SEED_PATH, 'utf-8');
+    const seed = JSON.parse(seedRaw) as Partial<StoreDatabase>;
+    const initial: StoreDatabase = {
+      categories: seed.categories || [],
+      products: seed.products || [],
+      orders: seed.orders || [],
+      settings: normalizeSettings(seed.settings),
+      phoneToTelegramChat: {},
+      phoneToMaxChat: {},
+    };
+    saveStore(initial);
+    return initial;
+  }
+
+  const empty: StoreDatabase = {
+    categories: [],
+    products: [],
+    orders: [],
+    settings: { ...DEFAULT_SETTINGS },
+    phoneToTelegramChat: {},
+    phoneToMaxChat: {},
+  };
+  saveStore(empty);
+  return empty;
+}
+
+function saveStore(db: StoreDatabase): void {
+  fs.writeFileSync(STORE_PATH, JSON.stringify(db, null, 2), 'utf-8');
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function formatMoney(amount: number): string {
+  return `${new Intl.NumberFormat('ru-RU').format(Math.round(amount))} ₽`;
+}
+
+function formatQty(qty: number, unit: string): string {
+  return `${Math.round(qty * 10) / 10} ${unit}`;
+}
+
+function getTelegramConfig(): { token: string; chatIds: string[] } | null {
+  const token = '9050195041:AAGi7MwU8RPKZFdp8JaAU1sMkLFDDdqguWk';
+  const envChatIds = process.env.TELEGRAM_CHAT_ID?.trim() || '5678128892,735817550';
+  const chatIds = Array.from(
+    new Set([
+      ...envChatIds.split(',').map((id) => id.trim()).filter(Boolean),
+      '5678128892',
+      '735817550',
+    ]),
+  );
+  if (chatIds.length === 0) return null;
+  return { token, chatIds };
+}
+
+function getStatusBadge(status: OrderStatus): string {
+  switch (status) {
+    case 'Новый':
+      return '🆕 Новый';
+    case 'Принят':
+      return '✅ Принят';
+    case 'В сборке':
+      return '📦 В сборке';
+    case 'В доставке':
+    case 'Доставляется':
+      return '🚚 В доставке';
+    case 'Выполнен':
+      return '🏁 Выполнен';
+    case 'Отменён':
+      return '❌ Отменён';
+    default:
+      return status;
+  }
+}
+
+function buildTelegramOrderText(order: OrderRecord): string {
+  const paymentLabel =
+    order.paymentMethod === 'card' ? 'Картой при получении' : 'Наличными при получении';
+  const deliveryLabel =
+    order.deliveryType === 'pickup' ? 'Самовывоз' : 'Доставка по городу';
+
+  const itemsText = order.items
+    .map((item, idx) => {
+      const fullName = item.variantLabel ? `${item.name} (${item.variantLabel})` : item.name;
+      return `${idx + 1}. ${escapeHtml(fullName)} — ${escapeHtml(formatQty(item.quantity, item.unit))} × ${escapeHtml(formatMoney(item.price))} = <b>${escapeHtml(formatMoney(item.price * item.quantity))}</b>`;
+    })
+    .join('\n');
+
+  return [
+    `🏷 <b>ПИКНИК · Заказ ${escapeHtml(order.orderNumber)}</b>`,
+    `📌 <b>Статус:</b> ${escapeHtml(getStatusBadge(order.status))}`,
+    '',
+    `👤 <b>Клиент:</b> ${escapeHtml(order.customerName)}`,
+    `📞 <b>Телефон:</b> ${escapeHtml(order.phone)}`,
+    `🚚 <b>Способ:</b> ${deliveryLabel}`,
+    `📍 <b>Адрес:</b> ${escapeHtml(order.address)}${order.apartment ? `, ${escapeHtml(order.apartment)}` : ''}`,
+    `📅 <b>Дата и время:</b> ${escapeHtml(order.deliveryDate)} · ${escapeHtml(order.deliverySlot)}`,
+    `💳 <b>Оплата:</b> ${paymentLabel}${order.cashChange ? ` (сдача с ${escapeHtml(order.cashChange)})` : ''}`,
+    order.comment ? `💬 <b>Комментарий:</b> ${escapeHtml(order.comment)}` : null,
+    '',
+    `📦 <b>Состав заказа:</b>`,
+    itemsText,
+    '',
+    `Товары: ${escapeHtml(formatMoney(order.subtotal))}`,
+    `Доставка: ${order.deliveryFee === 0 ? 'Бесплатно' : escapeHtml(formatMoney(order.deliveryFee))}`,
+    `💰 <b>Итого: ${escapeHtml(formatMoney(order.total))}</b>`,
+  ]
+    .filter((v) => v !== null)
+    .join('\n');
+}
+
+function buildTelegramOrderKeyboard(order: OrderRecord) {
+  if (order.status === 'Выполнен' || order.status === 'Отменён') {
+    return { inline_keyboard: [] as Array<Array<{ text: string; callback_data: string }>> };
+  }
+
+  const editPriceButton = { text: '✏️ Изменить сумму', callback_data: `ord:editprice:${order.id}` };
+
+  if (order.status === 'В доставке' || order.status === 'Доставляется') {
+    return {
+      inline_keyboard: [
+        [
+          { text: '🏁 Выполнен', callback_data: `ord:done:${order.id}` },
+          { text: '❌ Отменить', callback_data: `ord:cancel:${order.id}` },
+        ],
+        [editPriceButton],
+      ],
+    };
+  }
+
+  if (order.status === 'Принят' || order.status === 'В сборке') {
+    return {
+      inline_keyboard: [
+        [
+          { text: '🚚 В доставке', callback_data: `ord:delivery:${order.id}` },
+          { text: '🏁 Выполнен', callback_data: `ord:done:${order.id}` },
+        ],
+        [{ text: '❌ Отменить', callback_data: `ord:cancel:${order.id}` }, editPriceButton],
+      ],
+    };
+  }
+
+  return {
+    inline_keyboard: [
+      [
+        { text: '✅ Принять', callback_data: `ord:accept:${order.id}` },
+        { text: '🚚 В доставке', callback_data: `ord:delivery:${order.id}` },
+      ],
+      [{ text: '❌ Отменить', callback_data: `ord:cancel:${order.id}` }, editPriceButton],
+    ],
+  };
+}
+
+async function sendTelegramOrderNotification(orderId: string): Promise<void> {
+  const tg = getTelegramConfig();
+  if (!tg) return;
+
+  const db = loadStore();
+  const order = db.orders.find((o) => o.id === orderId);
+  if (!order) return;
+
+  const text = buildTelegramOrderText(order);
+  const reply_markup = buildTelegramOrderKeyboard(order);
+  const sentRefs: TelegramMessageRef[] = [];
+
+  await Promise.all(
+    tg.chatIds.map(async (chatId) => {
+      try {
+        const resp = await fetch(`https://api.telegram.org/bot${tg.token}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text,
+            parse_mode: 'HTML',
+            reply_markup,
+          }),
+        });
+        if (!resp.ok) {
+          const errBody = await resp.text();
+          console.error(`Telegram notification failed for chat ${chatId}:`, errBody);
+          return;
+        }
+        const json = (await resp.json()) as {
+          ok?: boolean;
+          result?: { message_id?: number };
+        };
+        if (json.ok && json.result?.message_id) {
+          sentRefs.push({ chatId, messageId: json.result.message_id });
+        }
+      } catch (err) {
+        console.error(`Telegram notification error for chat ${chatId}:`, err);
+      }
+    }),
+  );
+
+  if (sentRefs.length > 0) {
+    const latestDb = loadStore();
+    const idx = latestDb.orders.findIndex((o) => o.id === orderId);
+    if (idx !== -1) {
+      latestDb.orders[idx].telegramMessages = sentRefs;
+      saveStore(latestDb);
+    }
+  }
+}
+
+async function syncTelegramOrderMessages(order: OrderRecord): Promise<void> {
+  const tg = getTelegramConfig();
+  if (!tg || !order.telegramMessages || order.telegramMessages.length === 0) return;
+
+  const text = buildTelegramOrderText(order);
+  const reply_markup = buildTelegramOrderKeyboard(order);
+
+  await Promise.all(
+    order.telegramMessages.map(async (ref) => {
+      try {
+        const resp = await fetch(`https://api.telegram.org/bot${tg.token}/editMessageText`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: ref.chatId,
+            message_id: ref.messageId,
+            text,
+            parse_mode: 'HTML',
+            reply_markup,
+          }),
+        });
+        if (!resp.ok) {
+          const errText = await resp.text();
+          if (!errText.includes('message is not modified')) {
+            console.error('Telegram editMessageText error:', errText);
+          }
+        }
+      } catch (err) {
+        console.error('Telegram sync error:', err);
+      }
+    }),
+  );
+}
+
+function normalizePhone(phone: string): string {
+  const digits = phone.replace(/\D/g, '');
+  if (digits.length === 11 && (digits.startsWith('7') || digits.startsWith('8'))) {
+    return '7' + digits.slice(1);
+  }
+  return digits;
+}
+
+async function sendTelegramMessage(chatId: string, text: string, replyMarkup?: unknown): Promise<boolean> {
+  const tg = getTelegramConfig();
+  if (!tg || !chatId) return false;
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${tg.token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        parse_mode: 'HTML',
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      }),
+    });
+    return res.ok;
+  } catch (err) {
+    console.error(`Failed to send Telegram message to ${chatId}:`, err);
+    return false;
+  }
+}
+
+async function sendMaxCustomerNotification(chatId: string, text: string): Promise<boolean> {
+  const maxToken = process.env.MAX_BOT_TOKEN?.trim();
+  if (!maxToken || !chatId) return false;
+  try {
+    const res = await fetch('https://api.max.ru/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${maxToken}`,
+      },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+      }),
+    });
+    return res.ok;
+  } catch (err) {
+    console.error(`Failed to send MAX message to ${chatId}:`, err);
+    return false;
+  }
+}
+
+async function sendCustomerOrderConfirmation(order: OrderRecord): Promise<void> {
+  const tgChatId = order.customerTelegramChatId;
+  const maxChatId = order.customerMaxChatId;
+  if (!tgChatId && !maxChatId) return;
+
+  const deliveryLabel = order.deliveryType === 'pickup' ? 'Самовывоз' : 'Доставка по городу';
+  const confirmationText = [
+    `🎉 <b>Ваш заказ ${escapeHtml(order.orderNumber)} принят!</b>`,
+    '',
+    `📍 <b>${deliveryLabel}:</b> ${escapeHtml(order.address)}${order.apartment ? `, кв./оф. ${escapeHtml(order.apartment)}` : ''}`,
+    `📅 <b>Дата и время:</b> ${escapeHtml(order.deliveryDate)} · ${escapeHtml(order.deliverySlot)}`,
+    `💳 <b>Оплата:</b> ${order.paymentMethod === 'card' ? 'Картой при получении' : 'Наличными при получении'}${order.cashChange ? ` (сдача с ${escapeHtml(order.cashChange)})` : ''}`,
+    `💰 <b>Сумма к оплате: ${escapeHtml(formatMoney(order.total))}</b>`,
+    '',
+    `Статус: 🆕 <b>Новый</b> (передан в магазин).`,
+    `<i>Мы пришлём вам уведомление сюда, как только магазин примет заказ или передаст его курьеру!</i>`,
+  ].join('\n');
+
+  if (tgChatId) {
+    await sendTelegramMessage(tgChatId, confirmationText);
+  }
+  if (maxChatId) {
+    await sendMaxCustomerNotification(maxChatId, confirmationText.replace(/<[^>]+>/g, ''));
+  }
+}
+
+async function notifyCustomerOrderStatusChange(order: OrderRecord): Promise<void> {
+  const tgChatId = order.customerTelegramChatId;
+  const maxChatId = order.customerMaxChatId;
+  if (!tgChatId && !maxChatId) return;
+
+  let title = '';
+  let hint = '';
+
+  switch (order.status) {
+    case 'Принят':
+    case 'В сборке':
+      title = `✅ <b>Заказ ${escapeHtml(order.orderNumber)} принят!</b>`;
+      hint = `Магазин «ПИКНИК» начал сборку вашего заказа.`;
+      break;
+    case 'В доставке':
+    case 'Доставляется':
+      if (order.deliveryType === 'pickup') {
+        title = `📦 <b>Заказ ${escapeHtml(order.orderNumber)} собран и готов к выдаче!</b>`;
+        hint = `Ждём вас в магазине по адресу:\n${escapeHtml(order.address)}`;
+      } else {
+        title = `🚚 <b>Заказ ${escapeHtml(order.orderNumber)} передан курьеру!</b>`;
+        hint = `Курьер уже в пути по вашему адресу:\n${escapeHtml(order.address)}${order.apartment ? `, кв./оф. ${escapeHtml(order.apartment)}` : ''}`;
+      }
+      break;
+    case 'Выполнен':
+      title = `🏁 <b>Заказ ${escapeHtml(order.orderNumber)} выполнен!</b>`;
+      hint = `Спасибо за покупку в магазине «ПИКНИК»! Приятного аппетита и отличного дня!`;
+      break;
+    case 'Отменён':
+      title = `❌ <b>Заказ ${escapeHtml(order.orderNumber)} отменён.</b>`;
+      hint = `Если у вас возникли вопросы, свяжитесь с магазином: +7 (911) 063-47-85`;
+      break;
+    default:
+      title = `ℹ️ <b>Статус заказа ${escapeHtml(order.orderNumber)}: ${escapeHtml(order.status)}</b>`;
+      hint = `Статус вашего заказа обновлён.`;
+      break;
+  }
+
+  const messageText = [
+    title,
+    '',
+    hint,
+    '',
+    `💰 Сумма к оплате: <b>${escapeHtml(formatMoney(order.total))}</b>`,
+    `📅 ${escapeHtml(order.deliveryDate)} · ${escapeHtml(order.deliverySlot)}`,
+  ].join('\n');
+
+  if (tgChatId) {
+    await sendTelegramMessage(tgChatId, messageText);
+  }
+  if (maxChatId) {
+    await sendMaxCustomerNotification(maxChatId, messageText.replace(/<[^>]+>/g, ''));
+  }
+}
+
+async function notifyCustomerPriceChange(order: OrderRecord, oldTotal: number): Promise<void> {
+  const tgChatId = order.customerTelegramChatId;
+  const maxChatId = order.customerMaxChatId;
+  if (!tgChatId && !maxChatId) return;
+
+  const messageText = [
+    `✏️ <b>Сумма заказа ${escapeHtml(order.orderNumber)} скорректирована</b>`,
+    '',
+    `Было: <s>${escapeHtml(formatMoney(oldTotal))}</s>`,
+    `Стало: <b>${escapeHtml(formatMoney(order.total))}</b> (по точному весу товаров)`,
+    '',
+    `Статус заказа: <b>${escapeHtml(order.status)}</b>`,
+  ].join('\n');
+
+  if (tgChatId) {
+    await sendTelegramMessage(tgChatId, messageText);
+  }
+  if (maxChatId) {
+    await sendMaxCustomerNotification(maxChatId, messageText.replace(/<[^>]+>/g, ''));
+  }
+}
+
+interface TelegramCallbackQuery {
+  id: string;
+  data?: string;
+  message?: {
+    chat?: { id?: number | string };
+    message_id?: number;
+    text?: string;
+  };
+}
+
+// In-memory store for admin waiting to send new sum (chatId:orderId -> true)
+const telegramPriceEditSessions = new Map<string, string>();
+
+const liveEventClients = new Set<Response>();
+
+function broadcastOrderUpdate(orderId?: string): void {
+  const payload = JSON.stringify({
+    type: 'orders_updated',
+    orderId: orderId || null,
+    ts: Date.now(),
+  });
+  for (const client of liveEventClients) {
+    try {
+      client.write(`event: orders\ndata: ${payload}\n\n`);
+    } catch {
+      liveEventClients.delete(client);
+    }
+  }
+}
+
+function getTelegramWebhookSecret(botToken: string): string {
+  return crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`tg-webhook:${botToken}`)
+    .digest('hex')
+    .slice(0, 48);
+}
+
+async function processTelegramCallbackQuery(
+  cq: TelegramCallbackQuery,
+  cfg: { token: string; chatIds: string[] },
+): Promise<void> {
+  if (!cq.data) return;
+
+  const chatId = cq.message?.chat?.id !== undefined ? String(cq.message.chat.id) : '';
+  if (!chatId || !cfg.chatIds.includes(chatId)) {
+    return;
+  }
+
+  const parts = cq.data.split(':');
+  if (parts.length < 3 || parts[0] !== 'ord') return;
+
+  const action = parts[1];
+  const orderId = parts[2];
+
+  if (action === 'editprice') {
+    telegramPriceEditSessions.set(`${chatId}`, orderId);
+    await Promise.allSettled([
+      fetch(`https://api.telegram.org/bot${cfg.token}/answerCallbackQuery`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          callback_query_id: cq.id,
+          text: 'Введите новую итоговую сумму заказа (в рублях) в чат:',
+        }),
+      }),
+      fetch(`https://api.telegram.org/bot${cfg.token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: `✏️ Введите новую итоговую сумму (только число в рублях) для заказа <b>${orderId}</b>:`,
+          parse_mode: 'HTML',
+        }),
+      }),
+    ]);
+    return;
+  }
+
+  const nextStatus: OrderStatus | null =
+    action === 'accept'
+      ? 'Принят'
+      : action === 'delivery'
+        ? 'В доставке'
+        : action === 'done'
+          ? 'Выполнен'
+          : action === 'cancel'
+            ? 'Отменён'
+            : null;
+
+  if (!nextStatus) return;
+
+  const db = loadStore();
+  const idx = db.orders.findIndex((o) => o.id === orderId);
+  let answerText = 'Заказ не найден';
+  let updatedOrder: OrderRecord | null = null;
+
+  if (idx !== -1) {
+    const nowIso = new Date().toISOString();
+    const prevStatus = db.orders[idx].status;
+    db.orders[idx].status = nextStatus;
+    db.orders[idx].statusUpdatedAt = nowIso;
+    if (nextStatus === 'Выполнен') {
+      db.orders[idx].trackingFinished = true;
+      db.orders[idx].trackingFinishedAt = nowIso;
+    }
+    saveStore(db);
+    updatedOrder = db.orders[idx];
+    answerText = `ПИКНИК: ${updatedOrder.orderNumber} — ${nextStatus}`;
+    broadcastOrderUpdate(updatedOrder.id);
+    if (prevStatus !== nextStatus) {
+      void notifyCustomerOrderStatusChange(updatedOrder);
+    }
+  }
+
+  await Promise.allSettled([
+    fetch(`https://api.telegram.org/bot${cfg.token}/answerCallbackQuery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        callback_query_id: cq.id,
+        text: answerText,
+      }),
+    }),
+    updatedOrder ? syncTelegramOrderMessages(updatedOrder) : Promise.resolve(),
+  ]);
+}
+
+function getPublicAppUrl(): string | null {
+  const candidates = [process.env.APP_URL, process.env.PUBLIC_URL];
+  for (const raw of candidates) {
+    const val = raw?.trim();
+    if (val && val !== 'MY_APP_URL' && /^https:\/\/.+/i.test(val)) {
+      return val.replace(/\/+$/, '');
+    }
+  }
+  return null;
+}
+
+async function configureTelegramMiniAppMenu(token: string): Promise<void> {
+  const publicUrl = getPublicAppUrl();
+  try {
+    await fetch(`https://api.telegram.org/bot${token}/setMyCommands`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        commands: [
+          { command: 'start', description: 'Открыть магазин «ПИКНИК»' },
+          { command: 'app', description: 'Запустить мини-приложение' },
+        ],
+      }),
+    });
+
+    if (publicUrl) {
+      await fetch(`https://api.telegram.org/bot${token}/setChatMenuButton`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          menu_button: {
+            type: 'web_app',
+            text: 'Магазин',
+            web_app: { url: publicUrl },
+          },
+        }),
+      });
+    }
+  } catch {
+    // Ignore menu setup network errors
+  }
+}
+
+async function processTelegramTextMessage(
+  chatId: string,
+  rawText: string,
+  cfg: { token: string; chatIds: string[] },
+): Promise<void> {
+  if (!chatId || !rawText) return;
+
+  const trimmed = rawText.trim();
+  const cmd = trimmed.split(/\s+/)[0].toLowerCase().split('@')[0];
+
+  if (cmd === '/start' || cmd === '/app' || cmd === '/shop' || cmd === '/menu') {
+    const publicUrl = getPublicAppUrl();
+    const inline_keyboard = publicUrl
+      ? [[{ text: '🛒 Открыть магазин «ПИКНИК»', web_app: { url: publicUrl } }]]
+      : [[{ text: '🌭 Перейти на edaknd.ru', url: 'https://edaknd.ru' }]];
+
+    await fetch(`https://api.telegram.org/bot${cfg.token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: [
+          '🥩 <b>Магазин «ПИКНИК» · г. Кандалакша</b>',
+          '',
+          'Отборное мясо, северная рыба, пельмени и полуфабрикаты собственного производства с доставкой на дом.',
+          'Нажмите кнопку ниже, чтобы открыть каталог и оформить заказ прямо здесь:',
+        ].join('\n'),
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard },
+      }),
+    }).catch(() => {});
+    return;
+  }
+
+  const cleanedPhone = trimmed.replace(/[\s\-()]/g, '');
+  if (/^(\+7|8|7)\d{10}$/.test(cleanedPhone)) {
+    const db = loadStore();
+    const normalized = normalizePhone(cleanedPhone);
+    db.phoneToTelegramChat = db.phoneToTelegramChat || {};
+    db.phoneToTelegramChat[normalized] = chatId;
+    saveStore(db);
+    await fetch(`https://api.telegram.org/bot${cfg.token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: `✅ Номер <b>${escapeHtml(trimmed)}</b> успешно привязан! Теперь уведомления о статусах ваших заказов будут приходить прямо в этот чат.`,
+        parse_mode: 'HTML',
+      }),
+    }).catch(() => {});
+    return;
+  }
+
+  if (!cfg.chatIds.includes(chatId)) return;
+
+  if (trimmed === '/report' || trimmed === '/stats' || trimmed.toLowerCase() === 'отчет' || trimmed.toLowerCase() === 'отчёт') {
+    await sendTelegramDailyReport({ targetChatId: chatId, markAsSent: false });
+    return;
+  }
+
+  const pendingOrderId = telegramPriceEditSessions.get(chatId);
+  if (!pendingOrderId) return;
+
+  // Extract numeric price even if user typed "1500 руб" or "1 500" or "1500,50"
+  const cleaned = rawText.trim().replace(/\s+/g, '').replace(',', '.');
+  const match = cleaned.match(/(\d+(?:\.\d+)?)/);
+  const newTotal = match ? Number(match[1]) : NaN;
+
+  if (Number.isFinite(newTotal) && newTotal >= 0) {
+    telegramPriceEditSessions.delete(chatId);
+    const db = loadStore();
+    const idx = db.orders.findIndex((o) => o.id === pendingOrderId);
+    if (idx !== -1) {
+      const oldTotal = db.orders[idx].total;
+      db.orders[idx].total = Math.round(newTotal);
+      db.orders[idx].statusUpdatedAt = new Date().toISOString();
+      saveStore(db);
+      const updatedOrder = db.orders[idx];
+      broadcastOrderUpdate(updatedOrder.id);
+      await syncTelegramOrderMessages(updatedOrder);
+      if (oldTotal !== updatedOrder.total) {
+        void notifyCustomerPriceChange(updatedOrder, oldTotal);
+      }
+
+      await fetch(`https://api.telegram.org/bot${cfg.token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: `✅ Сумма заказа <b>${updatedOrder.orderNumber}</b> успешно изменена: <s>${oldTotal} ₽</s> → <b>${updatedOrder.total} ₽</b>`,
+          parse_mode: 'HTML',
+        }),
+      }).catch(() => {});
+    }
+  } else {
+    await fetch(`https://api.telegram.org/bot${cfg.token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: `⚠️ Не удалось распознать сумму. Введите только число (например: 1450):`,
+      }),
+    }).catch(() => {});
+  }
+}
+
+let telegramPollerStarted = false;
+let syncUpdatesInFlight: Promise<void> | null = null;
+
+async function pullTelegramUpdates(longPollSeconds: number): Promise<void> {
+  const cfg = getTelegramConfig();
+  if (!cfg) return;
+  if (syncUpdatesInFlight) {
+    return syncUpdatesInFlight;
+  }
+
+  const run = async () => {
+    const controller = new AbortController();
+    const timeoutMs = (longPollSeconds + 5) * 1000;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const initialDb = loadStore();
+      const currentOffset = initialDb.telegramUpdateOffset || 0;
+
+      const resp = await fetch(`https://api.telegram.org/bot${cfg.token}/getUpdates`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          offset: currentOffset,
+          timeout: longPollSeconds,
+          allowed_updates: ['callback_query', 'message'],
+        }),
+      });
+
+      if (!resp.ok) {
+        if (resp.status === 409) {
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+        return;
+      }
+
+      const payload = (await resp.json()) as {
+        ok?: boolean;
+        result?: Array<{
+          update_id: number;
+          callback_query?: TelegramCallbackQuery;
+          message?: {
+            chat?: { id?: number | string };
+            text?: string;
+          };
+        }>;
+      };
+
+      if (!payload.ok || !Array.isArray(payload.result) || payload.result.length === 0) {
+        return;
+      }
+
+      let maxOffset = currentOffset;
+      for (const update of payload.result) {
+        maxOffset = Math.max(maxOffset, update.update_id + 1);
+        if (update.callback_query) {
+          await processTelegramCallbackQuery(update.callback_query, cfg);
+        } else if (update.message?.text) {
+          const chatId = update.message.chat?.id !== undefined ? String(update.message.chat.id) : '';
+          await processTelegramTextMessage(chatId, update.message.text, cfg);
+        }
+      }
+
+      if (maxOffset > currentOffset) {
+        const latestDb = loadStore();
+        latestDb.telegramUpdateOffset = Math.max(latestDb.telegramUpdateOffset || 0, maxOffset);
+        saveStore(latestDb);
+      }
+    } catch {
+      // Ignore transient abort or network timeout errors
+    } finally {
+      clearTimeout(timer);
+      syncUpdatesInFlight = null;
+    }
+  };
+
+  syncUpdatesInFlight = run();
+  return syncUpdatesInFlight;
+}
+
+function startTelegramCallbackPoller(): void {
+  if (telegramPollerStarted) return;
+  const tg = getTelegramConfig();
+  if (!tg) return;
+  telegramPollerStarted = true;
+
+  const explicitWebhook = process.env.TELEGRAM_WEBHOOK_URL?.trim();
+
+  const runLoop = async () => {
+    void configureTelegramMiniAppMenu(tg.token);
+
+    if (explicitWebhook) {
+      try {
+        await fetch(`https://api.telegram.org/bot${tg.token}/setWebhook`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            url: explicitWebhook,
+            allowed_updates: ['callback_query', 'message'],
+            secret_token: getTelegramWebhookSecret(tg.token),
+          }),
+        });
+      } catch {
+        // Ignore webhook setup error
+      }
+      return;
+    }
+
+    try {
+      await fetch(`https://api.telegram.org/bot${tg.token}/deleteWebhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({ drop_pending_updates: false }),
+      });
+    } catch {
+      // Ignore startup webhook cleanup errors
+    }
+
+    while (true) {
+      const cfg = getTelegramConfig();
+      if (!cfg) {
+        await new Promise((r) => setTimeout(r, 10000));
+        continue;
+      }
+      await pullTelegramUpdates(8);
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  };
+
+  void runLoop();
+}
+
+async function notifyNewOrder(order: OrderRecord): Promise<void> {
+  try {
+    startTelegramCallbackPoller();
+    await Promise.allSettled([
+      sendTelegramOrderNotification(order.id),
+      sendCustomerOrderConfirmation(order),
+    ]);
+  } catch (err) {
+    console.error('Order notification error:', err);
+  }
+}
+
+function getMoscowDateTimeParts(date = new Date()): {
+  dateIso: string;
+  displayDate: string;
+  hour: number;
+  minute: number;
+} {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Moscow',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+
+  const getStr = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+  const year = getStr('year');
+  const month = getStr('month');
+  const day = getStr('day');
+  const rawHour = Number(getStr('hour'));
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = Number(getStr('minute'));
+
+  return {
+    dateIso: `${year}-${month}-${day}`,
+    displayDate: `${day}.${month}.${year}`,
+    hour,
+    minute,
+  };
+}
+
+function buildTelegramDailyReportText(db: StoreDatabase, targetDateIso: string, displayDate: string): string {
+  const todayOrders = db.orders.filter((order) => {
+    const dt = new Date(order.createdAt);
+    if (Number.isNaN(dt.getTime())) return false;
+    return getMoscowDateTimeParts(dt).dateIso === targetDateIso;
+  });
+
+  const doneOrders = todayOrders.filter((o) => o.status === 'Выполнен');
+  const cancelledOrders = todayOrders.filter((o) => o.status === 'Отменён');
+  const activeOrders = todayOrders.filter(
+    (o) => o.status !== 'Выполнен' && o.status !== 'Отменён',
+  );
+
+  const doneSum = doneOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+  const cancelledSum = cancelledOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+  const activeSum = activeOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+  const totalValidSum = doneSum + activeSum;
+
+  return [
+    `📊 <b>ПИКНИК · Итоги дня за ${escapeHtml(displayDate)} (20:00 МСК)</b>`,
+    '',
+    `📦 <b>Всего заказов:</b> ${todayOrders.length}`,
+    `🏁 <b>Выполнено:</b> ${doneOrders.length} шт. на сумму <b>${escapeHtml(formatMoney(doneSum))}</b>`,
+    `❌ <b>Отменено:</b> ${cancelledOrders.length} шт.${cancelledOrders.length > 0 ? ` (на сумму ${escapeHtml(formatMoney(cancelledSum))})` : ''}`,
+    activeOrders.length > 0
+      ? `🚚 <b>Ещё в работе:</b> ${activeOrders.length} шт. на сумму ${escapeHtml(formatMoney(activeSum))}`
+      : null,
+    '',
+    `💰 <b>Общая сумма заказов (без отмен): ${escapeHtml(formatMoney(totalValidSum))}</b>`,
+  ]
+    .filter((v) => v !== null)
+    .join('\n');
+}
+
+async function sendTelegramDailyReport(options?: {
+  targetChatId?: string;
+  markAsSent?: boolean;
+}): Promise<{ ok: boolean; sentTo: number; dateIso: string }> {
+  const tg = getTelegramConfig();
+  const msk = getMoscowDateTimeParts();
+  if (!tg) {
+    return { ok: false, sentTo: 0, dateIso: msk.dateIso };
+  }
+
+  const db = loadStore();
+  if (options?.markAsSent !== false) {
+    db.lastDailyReportDate = msk.dateIso;
+    saveStore(db);
+  }
+
+  const text = buildTelegramDailyReportText(db, msk.dateIso, msk.displayDate);
+  const recipients = options?.targetChatId ? [options.targetChatId] : tg.chatIds;
+  let sentCount = 0;
+
+  await Promise.all(
+    recipients.map(async (chatId) => {
+      try {
+        const resp = await fetch(`https://api.telegram.org/bot${tg.token}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            chat_id: chatId,
+            text,
+            parse_mode: 'HTML',
+          }),
+        });
+        if (resp.ok) {
+          sentCount++;
+        } else {
+          const errText = await resp.text();
+          console.error(`Daily report failed for chat ${chatId}:`, errText);
+        }
+      } catch (err) {
+        console.error(`Daily report error for chat ${chatId}:`, err);
+      }
+    }),
+  );
+
+  return { ok: sentCount > 0, sentTo: sentCount, dateIso: msk.dateIso };
+}
+
+let dailyReportSchedulerStarted = false;
+
+function startDailyTelegramReportScheduler(): void {
+  if (dailyReportSchedulerStarted) return;
+  dailyReportSchedulerStarted = true;
+
+  const checkAndSend = async () => {
+    try {
+      const msk = getMoscowDateTimeParts();
+      if (msk.hour < 20) return;
+
+      const db = loadStore();
+      if (db.lastDailyReportDate === msk.dateIso) return;
+
+      await sendTelegramDailyReport({ markAsSent: true });
+    } catch (err) {
+      console.error('Daily Telegram report scheduler error:', err);
+    }
+  };
+
+  void checkAndSend();
+  setInterval(() => {
+    void checkAndSend();
+  }, 30000);
+}
+
+function sanitizePublicOrder(order: OrderRecord) {
+  const { viewToken: _vt, telegramMessages: _tm, ...safe } = order;
+  return safe;
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '12mb' }));
+
+  // Serve uploaded files and static assets (including PWA manifest, icons, and sw.js)
+  app.use('/uploads', express.static(UPLOADS_DIR));
+  app.use('/assets', express.static(path.resolve(__dirname, 'public', 'assets')));
+  app.use(express.static(path.resolve(__dirname, 'public'), { index: false }));
+
+  // Store catalog read
+  app.get('/api/store', (_req, res) => {
+    const db = loadStore();
+    const sortedCategories = [...db.categories].sort((a, b) => a.order - b.order);
+    res.json({
+      categories: sortedCategories,
+      products: db.products,
+      settings: normalizeSettings(db.settings),
+    });
+  });
+
+  // Store settings update (Admin only)
+  app.put('/api/settings', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const body = req.body as Partial<StoreSettingsRecord>;
+    const current = normalizeSettings(db.settings);
+    const updated: StoreSettingsRecord = {
+      announcementEnabled:
+        typeof body.announcementEnabled === 'boolean'
+          ? body.announcementEnabled
+          : current.announcementEnabled,
+      announcementText:
+        typeof body.announcementText === 'string' && body.announcementText.trim()
+          ? body.announcementText.trim()
+          : current.announcementText,
+      announcementLinkText:
+        typeof body.announcementLinkText === 'string' && body.announcementLinkText.trim()
+          ? body.announcementLinkText.trim()
+          : current.announcementLinkText,
+      announcementLinkUrl:
+        typeof body.announcementLinkUrl === 'string' && body.announcementLinkUrl.trim()
+          ? body.announcementLinkUrl.trim()
+          : current.announcementLinkUrl,
+    };
+    db.settings = updated;
+    saveStore(db);
+    res.json(updated);
+  });
+
+  // Admin authentication endpoints
+  app.get('/api/admin/status', (req, res) => {
+    res.json({
+      authenticated: isAdminRequest(req),
+      passwordConfigured: isAdminPasswordConfigured(),
+      envManaged: Boolean(process.env.ADMIN_PASSWORD?.trim()),
+    });
+  });
+
+  app.post('/api/admin/setup', (req, res) => {
+    if (isAdminPasswordConfigured()) {
+      res.status(403).json({ error: 'Пароль владельца уже задан. Выполните вход.' });
+      return;
+    }
+    const { password } = req.body as { password?: string };
+    const trimmed = typeof password === 'string' ? password.trim() : '';
+    if (trimmed.length < 4) {
+      res.status(400).json({ error: 'Пароль должен содержать минимум 4 символа' });
+      return;
+    }
+    const cfg = loadAuthConfig();
+    const salt = crypto.randomBytes(16).toString('hex');
+    cfg.passwordSalt = salt;
+    cfg.passwordHash = hashPasswordScrypt(trimmed, salt);
+    saveAuthConfig(cfg);
+    const token = setAdminSessionCookie(req, res);
+    res.json({ ok: true, authenticated: true, passwordConfigured: true, token });
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    if (!isAdminPasswordConfigured()) {
+      res.status(400).json({ error: 'Сначала задайте пароль владельца' });
+      return;
+    }
+    const { password } = req.body as { password?: string };
+    const candidate = typeof password === 'string' ? password.trim() : '';
+    if (!candidate || !verifyAdminPassword(candidate)) {
+      res.status(401).json({ error: 'Неверный пароль' });
+      return;
+    }
+    const token = setAdminSessionCookie(req, res);
+    res.json({ ok: true, authenticated: true, token });
+  });
+
+  app.post('/api/admin/logout', (req, res) => {
+    clearAdminSessionCookie(req, res);
+    res.json({ ok: true, authenticated: false });
+  });
+
+  // Categories CRUD (Admin only)
+  app.post('/api/categories', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const { name, subtitle, image } = req.body as Partial<CategoryRecord>;
+    if (!name || !name.trim()) {
+      res.status(400).json({ error: 'Название категории обязательно' });
+      return;
+    }
+    const maxOrder = db.categories.reduce((m, c) => Math.max(m, c.order), 0);
+    const created: CategoryRecord = {
+      id: `cat_${Date.now()}`,
+      name: name.trim(),
+      subtitle: (subtitle || '').trim(),
+      image: (image || '/assets/piknik/bgm.webp').trim(),
+      order: maxOrder + 1,
+    };
+    db.categories.push(created);
+    saveStore(db);
+    res.status(201).json(created);
+  });
+
+  app.put('/api/categories/:id', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const idx = db.categories.findIndex((c) => c.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Категория не найдена' });
+      return;
+    }
+    const current = db.categories[idx];
+    const body = req.body as Partial<CategoryRecord>;
+    const updated: CategoryRecord = {
+      ...current,
+      name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : current.name,
+      subtitle: typeof body.subtitle === 'string' ? body.subtitle.trim() : current.subtitle,
+      image: typeof body.image === 'string' && body.image.trim() ? body.image.trim() : current.image,
+      order: typeof body.order === 'number' ? body.order : current.order,
+    };
+    db.categories[idx] = updated;
+    // Propagate categoryName updates to products
+    db.products = db.products.map((p) =>
+      p.categoryId === updated.id ? { ...p, categoryName: updated.name } : p,
+    );
+    saveStore(db);
+    res.json(updated);
+  });
+
+  app.delete('/api/categories/:id', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const exists = db.categories.some((c) => c.id === req.params.id);
+    if (!exists) {
+      res.status(404).json({ error: 'Категория не найдена' });
+      return;
+    }
+    db.categories = db.categories.filter((c) => c.id !== req.params.id);
+    saveStore(db);
+    res.json({ ok: true });
+  });
+
+  // Products CRUD (Admin only)
+  app.post('/api/products', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const body = req.body as Partial<ProductRecord>;
+    if (!body.name || !body.name.trim()) {
+      res.status(400).json({ error: 'Название товара обязательно' });
+      return;
+    }
+    const cat = db.categories.find((c) => c.id === body.categoryId) || db.categories[0];
+    const unit = (body.unit || 'кг').trim();
+    const minOrder =
+      typeof body.minOrder === 'number' && body.minOrder > 0
+        ? body.minOrder
+        : unit === 'кг'
+          ? 0.5
+          : 1;
+    const isHit = Boolean(body.isHit);
+    const isNew = Boolean(body.isNew);
+    const derivedTag = body.tag?.trim() || (isHit ? 'Хит продаж' : isNew ? 'Новинка' : undefined);
+
+    const sanitizeVariants = (raw: unknown): ProductVariantRecord[] | undefined => {
+      if (!Array.isArray(raw)) return undefined;
+      const cleaned = raw
+        .map((v, i) => {
+          const obj = v as Partial<ProductVariantRecord>;
+          const label = typeof obj.label === 'string' ? obj.label.trim() : '';
+          const price = Math.max(0, Math.round(Number(obj.price) || 0));
+          const id =
+            typeof obj.id === 'string' && obj.id.trim()
+              ? obj.id.trim()
+              : `var_${Date.now()}_${i}`;
+          return label ? { id, label, price } : null;
+        })
+        .filter((v): v is ProductVariantRecord => v !== null);
+      return cleaned.length > 0 ? cleaned : undefined;
+    };
+
+    const variants = sanitizeVariants(body.variants);
+    const basePrice = variants
+      ? Math.min(...variants.map((v) => v.price))
+      : Math.max(0, Math.round(Number(body.price) || 0));
+
+    const created: ProductRecord = {
+      id: `item_${Date.now()}`,
+      name: body.name.trim(),
+      categoryId: cat ? cat.id : '19216',
+      categoryName: cat ? cat.name : 'Мясо',
+      subcategory: body.subcategory?.trim() || undefined,
+      price: basePrice,
+      unit,
+      minOrder,
+      description: (body.description || '').trim(),
+      image: (body.image || (cat ? cat.image : '/assets/piknik/bgm.webp')).trim(),
+      tag: derivedTag,
+      isHit,
+      isNew,
+      inStock: body.inStock !== false,
+      popularScore: Number(body.popularScore) || 120,
+      ...(variants ? { variants } : {}),
+    };
+    db.products.unshift(created);
+    saveStore(db);
+    res.status(201).json(created);
+  });
+
+  app.put('/api/products/:id', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const idx = db.products.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Товар не найден' });
+      return;
+    }
+    const current = db.products[idx];
+    const body = req.body as Partial<ProductRecord>;
+    const cat = body.categoryId
+      ? db.categories.find((c) => c.id === body.categoryId)
+      : undefined;
+
+    const isHit = typeof body.isHit === 'boolean' ? body.isHit : current.isHit;
+    const isNew = typeof body.isNew === 'boolean' ? body.isNew : current.isNew;
+    let nextTag =
+      body.tag === ''
+        ? undefined
+        : typeof body.tag === 'string'
+          ? body.tag.trim()
+          : current.tag;
+    if (typeof body.isHit === 'boolean' || typeof body.isNew === 'boolean') {
+      if (isHit) nextTag = 'Хит продаж';
+      else if (isNew) nextTag = 'Новинка';
+      else if (nextTag === 'Хит продаж' || nextTag === 'Новинка') nextTag = undefined;
+    }
+
+    let nextVariants = current.variants;
+    if (Array.isArray(body.variants)) {
+      const cleaned = body.variants
+        .map((v, i) => {
+          const label = typeof v.label === 'string' ? v.label.trim() : '';
+          const price = Math.max(0, Math.round(Number(v.price) || 0));
+          const id =
+            typeof v.id === 'string' && v.id.trim() ? v.id.trim() : `var_${Date.now()}_${i}`;
+          return label ? { id, label, price } : null;
+        })
+        .filter((v): v is ProductVariantRecord => v !== null);
+      nextVariants = cleaned.length > 0 ? cleaned : undefined;
+    }
+
+    const nextPrice =
+      nextVariants && nextVariants.length > 0
+        ? Math.min(...nextVariants.map((v) => v.price))
+        : typeof body.price === 'number' && body.price >= 0
+          ? Math.round(body.price)
+          : current.price;
+
+    const updated: ProductRecord = {
+      ...current,
+      name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : current.name,
+      categoryId: cat ? cat.id : current.categoryId,
+      categoryName: cat ? cat.name : current.categoryName,
+      subcategory:
+        typeof body.subcategory === 'string'
+          ? body.subcategory.trim() || undefined
+          : current.subcategory,
+      price: nextPrice,
+      unit: typeof body.unit === 'string' && body.unit.trim() ? body.unit.trim() : current.unit,
+      minOrder:
+        typeof body.minOrder === 'number' && body.minOrder > 0 ? body.minOrder : current.minOrder,
+      description:
+        typeof body.description === 'string' ? body.description.trim() : current.description,
+      image: typeof body.image === 'string' ? body.image.trim() : current.image,
+      tag: nextTag,
+      isHit,
+      isNew,
+      inStock: typeof body.inStock === 'boolean' ? body.inStock : current.inStock,
+      variants: nextVariants,
+    };
+    if (!updated.variants) {
+      delete updated.variants;
+    }
+
+    db.products[idx] = updated;
+    saveStore(db);
+    res.json(updated);
+  });
+
+  app.delete('/api/products/:id', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const exists = db.products.some((p) => p.id === req.params.id);
+    if (!exists) {
+      res.status(404).json({ error: 'Товар не найден' });
+      return;
+    }
+    db.products = db.products.filter((p) => p.id !== req.params.id);
+    saveStore(db);
+    res.json({ ok: true });
+  });
+
+  // Upload image (Admin only)
+  app.post('/api/upload', requireAdmin, (req, res) => {
+    const { filename, dataUrl } = req.body as { filename?: string; dataUrl?: string };
+    if (!dataUrl || typeof dataUrl !== 'string') {
+      res.status(400).json({ error: 'Файл не передан' });
+      return;
+    }
+    const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,(.+)$/i);
+    if (!match) {
+      res.status(400).json({ error: 'Поддерживаются только изображения PNG, JPG, WEBP или GIF' });
+      return;
+    }
+    const ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase();
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length > 8 * 1024 * 1024) {
+      res.status(400).json({ error: 'Размер изображения превышает 8 МБ' });
+      return;
+    }
+    const safeBase = (filename || 'upload')
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 40);
+    const outName = `${safeBase || 'photo'}_${Date.now()}.${ext}`;
+    fs.writeFileSync(path.join(UPLOADS_DIR, outName), buffer);
+    res.json({ url: `/uploads/${outName}` });
+  });
+
+  // Live SSE stream for real-time order updates and keeping server responsive while storefront is open
+  app.get('/api/live-events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+
+    liveEventClients.add(res);
+    if (!syncUpdatesInFlight) {
+      void pullTelegramUpdates(0);
+    }
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        liveEventClients.delete(res);
+      }
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      liveEventClients.delete(res);
+    });
+  });
+
+  // Optional Telegram webhook endpoint (verified with HMAC secret_token)
+  app.post('/api/telegram/webhook', async (req, res) => {
+    const cfg = getTelegramConfig();
+    if (!cfg) {
+      res.status(404).json({ ok: false });
+      return;
+    }
+    const receivedSecret = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+    const expectedSecret = getTelegramWebhookSecret(cfg.token);
+    if (!receivedSecret || !safeEqualString(receivedSecret, expectedSecret)) {
+      res.status(403).json({ ok: false });
+      return;
+    }
+    const update = req.body as {
+      update_id?: number;
+      callback_query?: TelegramCallbackQuery;
+      message?: {
+        chat?: { id?: number | string };
+        text?: string;
+      };
+    };
+    if (update?.callback_query) {
+      await processTelegramCallbackQuery(update.callback_query, cfg);
+    } else if (update?.message?.text) {
+      const chatId = update.message.chat?.id !== undefined ? String(update.message.chat.id) : '';
+      await processTelegramTextMessage(chatId, update.message.text, cfg);
+    }
+    res.json({ ok: true });
+  });
+
+  // Orders API: full list requires Admin auth; buyers use /api/orders/my with per-order viewToken
+  app.post('/api/admin/telegram-daily-report', requireAdmin, async (_req, res) => {
+    const result = await sendTelegramDailyReport({ markAsSent: false });
+    if (!result.ok) {
+      res.status(502).json({ error: 'Не удалось отправить отчёт в Telegram' });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.get('/api/orders', requireAdmin, async (_req, res) => {
+    if (!syncUpdatesInFlight) {
+      await pullTelegramUpdates(0);
+    }
+    const db = loadStore();
+    res.json(
+      [...db.orders]
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .map(sanitizePublicOrder),
+    );
+  });
+
+  app.post('/api/orders/my', async (req, res) => {
+    if (!syncUpdatesInFlight) {
+      await pullTelegramUpdates(0);
+    }
+    const db = loadStore();
+    const { orders } = req.body as {
+      orders?: Array<{ id?: string; viewToken?: string }>;
+    };
+    if (!Array.isArray(orders) || orders.length === 0) {
+      res.json([]);
+      return;
+    }
+    const matched = db.orders
+      .filter((order) =>
+        orders.some(
+          (ref) =>
+            typeof ref.id === 'string' &&
+            typeof ref.viewToken === 'string' &&
+            ref.id === order.id &&
+            order.viewToken &&
+            safeEqualString(ref.viewToken, order.viewToken),
+        ),
+      )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(sanitizePublicOrder);
+    res.json(matched);
+  });
+
+  app.post('/api/orders/finish-tracking', async (req, res) => {
+    const db = loadStore();
+    const { id, viewToken } = req.body as { id?: string; viewToken?: string };
+    if (typeof id !== 'string' || typeof viewToken !== 'string' || !id || !viewToken) {
+      res.status(400).json({ error: 'Некорректные данные заказа' });
+      return;
+    }
+    const idx = db.orders.findIndex((o) => o.id === id);
+    if (idx === -1 || !db.orders[idx].viewToken || !safeEqualString(viewToken, db.orders[idx].viewToken!)) {
+      res.status(403).json({ error: 'Нет доступа к отслеживанию этого заказа' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const prevStatus = db.orders[idx].status;
+    if (db.orders[idx].status !== 'Отменён') {
+      db.orders[idx].status = 'Выполнен';
+      db.orders[idx].statusUpdatedAt = nowIso;
+    }
+    db.orders[idx].trackingFinished = true;
+    db.orders[idx].trackingFinishedAt = nowIso;
+    saveStore(db);
+    broadcastOrderUpdate(db.orders[idx].id);
+    await syncTelegramOrderMessages(db.orders[idx]);
+    if (prevStatus !== 'Выполнен' && db.orders[idx].status === 'Выполнен') {
+      void notifyCustomerOrderStatusChange(db.orders[idx]);
+    }
+    res.json({ ok: true, order: sanitizePublicOrder(db.orders[idx]) });
+  });
+
+  app.post('/api/orders', (req, res) => {
+    const db = loadStore();
+    const body = req.body as Partial<OrderRecord>;
+
+    if (!body.customerName || !body.phone || !Array.isArray(body.items) || body.items.length === 0) {
+      res.status(400).json({ error: 'Заполните имя, телефон и выберите товары' });
+      return;
+    }
+    if (!body.address || !body.address.trim()) {
+      res.status(400).json({ error: 'Укажите адрес доставки или пункт самовывоза' });
+      return;
+    }
+    if (!body.consentAccepted) {
+      res.status(400).json({ error: 'Требуется согласие на обработку персональных данных' });
+      return;
+    }
+
+    // Check operating hours in Europe/Moscow: do not accept orders for TODAY after 18:00 MSK
+    const mskParts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Europe/Moscow',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date());
+    const mskGet = (t: string) => Number(mskParts.find((p) => p.type === t)?.value || '0');
+    const rawMskHour = mskGet('hour');
+    const mskHour = rawMskHour === 24 ? 0 : rawMskHour;
+    const mskDateIso = `${mskGet('year')}-${String(mskGet('month')).padStart(2, '0')}-${String(mskGet('day')).padStart(2, '0')}`;
+    const deliveryDateStr = String(body.deliveryDate || '').trim();
+    const isOrderForToday =
+      !deliveryDateStr ||
+      deliveryDateStr.toLowerCase().startsWith('сегодня') ||
+      deliveryDateStr === mskDateIso;
+
+    if (mskHour >= 18 && isOrderForToday) {
+      res.status(400).json({
+        error:
+          'Прием заказов на сегодня завершен (работаем до 18:00 МСК). Выберите завтрашнюю дату доставки!',
+      });
+      return;
+    }
+
+    const deliveryType = body.deliveryType === 'pickup' ? 'pickup' : 'delivery';
+    const sanitizedItems: OrderItemRecord[] = body.items.map((item) => {
+      const liveProduct = db.products.find((p) => p.id === item.productId);
+      const matchedVariant =
+        item.variantId && liveProduct?.variants?.length
+          ? liveProduct.variants.find((v) => v.id === item.variantId)
+          : undefined;
+      const price = matchedVariant
+        ? matchedVariant.price
+        : liveProduct
+          ? liveProduct.price
+          : Math.max(0, Number(item.price) || 0);
+      const qty = Math.max(0.1, Math.round((Number(item.quantity) || 1) * 10) / 10);
+      return {
+        productId: String(item.productId),
+        name: liveProduct ? liveProduct.name : String(item.name || ''),
+        price,
+        unit: liveProduct ? liveProduct.unit : String(item.unit || 'кг'),
+        quantity: qty,
+        image: liveProduct ? liveProduct.image : String(item.image || ''),
+        ...(matchedVariant
+          ? { variantId: matchedVariant.id, variantLabel: matchedVariant.label }
+          : item.variantLabel
+            ? { variantId: item.variantId, variantLabel: String(item.variantLabel) }
+            : {}),
+      };
+    });
+
+    const subtotal = Math.round(
+      sanitizedItems.reduce((sum, it) => sum + it.price * it.quantity, 0),
+    );
+    if (deliveryType === 'delivery' && subtotal < 1000) {
+      res.status(400).json({ error: 'Минимальная сумма доставки по городу — 1 000 ₽' });
+      return;
+    }
+
+    const deliveryFee = deliveryType === 'pickup' || subtotal >= 1500 ? 0 : 200;
+    const total = subtotal + deliveryFee;
+
+    const rawCustomerTgId =
+      typeof body.customerTelegramChatId === 'string' && body.customerTelegramChatId.trim()
+        ? body.customerTelegramChatId.trim()
+        : '';
+    const rawCustomerMaxId =
+      typeof body.customerMaxChatId === 'string' && body.customerMaxChatId.trim()
+        ? body.customerMaxChatId.trim()
+        : '';
+
+    const normalizedPhone = normalizePhone(body.phone || '');
+    db.phoneToTelegramChat = db.phoneToTelegramChat || {};
+    db.phoneToMaxChat = db.phoneToMaxChat || {};
+
+    if (rawCustomerTgId && normalizedPhone) {
+      db.phoneToTelegramChat[normalizedPhone] = rawCustomerTgId;
+    }
+    if (rawCustomerMaxId && normalizedPhone) {
+      db.phoneToMaxChat[normalizedPhone] = rawCustomerMaxId;
+    }
+
+    const resolvedTelegramChatId = rawCustomerTgId || (normalizedPhone ? db.phoneToTelegramChat[normalizedPhone] : undefined);
+    const resolvedMaxChatId = rawCustomerMaxId || (normalizedPhone ? db.phoneToMaxChat[normalizedPhone] : undefined);
+
+    const orderNumber = `П-${1001 + db.orders.length}`;
+    const createdIso = new Date().toISOString();
+    const newOrder: OrderRecord = {
+      id: `ord_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      orderNumber,
+      createdAt: createdIso,
+      statusUpdatedAt: createdIso,
+      customerName: body.customerName.trim(),
+      phone: body.phone.trim(),
+      email: body.email?.trim() || '',
+      deliveryType,
+      city: 'Кандалакша',
+      address: body.address.trim(),
+      apartment: body.apartment?.trim() || '',
+      deliveryDate: body.deliveryDate || '',
+      deliverySlot: body.deliverySlot || '10:30 – 12:30',
+      paymentMethod: body.paymentMethod === 'cash' ? 'cash' : 'card',
+      cashChange: body.paymentMethod === 'cash' && typeof body.cashChange === 'string' ? body.cashChange.trim() : '',
+      comment: body.comment?.trim() || '',
+      consentAccepted: true,
+      items: sanitizedItems,
+      subtotal,
+      deliveryFee,
+      total,
+      status: 'Новый',
+      trackingFinished: false,
+      viewToken: crypto.randomBytes(16).toString('hex'),
+      sourcePlatform: (body.sourcePlatform === 'telegram' || body.sourcePlatform === 'max' ? body.sourcePlatform : 'web'),
+      customerTelegramChatId: resolvedTelegramChatId,
+      customerMaxChatId: resolvedMaxChatId,
+      customerUsername: typeof body.customerUsername === 'string' ? body.customerUsername.trim() : '',
+    };
+
+    db.orders.unshift(newOrder);
+    saveStore(db);
+    broadcastOrderUpdate(newOrder.id);
+
+    // Fire Telegram Bot notification asynchronously without delaying order confirmation
+    void notifyNewOrder(newOrder);
+
+    res.status(201).json(newOrder);
+  });
+
+  app.patch('/api/orders/:id', requireAdmin, async (req, res) => {
+    const db = loadStore();
+    const idx = db.orders.findIndex((o) => o.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Заказ не найден' });
+      return;
+    }
+    const ALLOWED_STATUSES: OrderStatus[] = [
+      'Новый',
+      'Принят',
+      'В сборке',
+      'В доставке',
+      'Доставляется',
+      'Выполнен',
+      'Отменён',
+    ];
+    const { status, total } = req.body as { status?: OrderStatus; total?: number };
+    let changed = false;
+    const nowIso = new Date().toISOString();
+    const prevStatus = db.orders[idx].status;
+    const prevTotal = db.orders[idx].total;
+    if (status && ALLOWED_STATUSES.includes(status)) {
+      db.orders[idx].status = status;
+      db.orders[idx].statusUpdatedAt = nowIso;
+      if (status === 'Выполнен') {
+        db.orders[idx].trackingFinished = true;
+        db.orders[idx].trackingFinishedAt = nowIso;
+      }
+      changed = true;
+    }
+    if (typeof total === 'number' && Number.isFinite(total) && total >= 0) {
+      db.orders[idx].total = Math.round(total);
+      db.orders[idx].statusUpdatedAt = nowIso;
+      changed = true;
+    }
+    if (changed) {
+      saveStore(db);
+      broadcastOrderUpdate(db.orders[idx].id);
+      await syncTelegramOrderMessages(db.orders[idx]);
+      if (status && status !== prevStatus) {
+        void notifyCustomerOrderStatusChange(db.orders[idx]);
+      }
+      if (typeof total === 'number' && Math.round(total) !== prevTotal) {
+        void notifyCustomerPriceChange(db.orders[idx], prevTotal);
+      }
+    }
+    res.json(sanitizePublicOrder(db.orders[idx]));
+  });
+
+  // Strict Kandalaksha-only Nominatim proxy (never returns other cities like Naberezhnye Chelny)
+  app.get('/api/geocode/kandalaksha', async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    const lat = req.query.lat ? Number(req.query.lat) : null;
+    const lng = req.query.lng ? Number(req.query.lng) : null;
+    const apiKey = 'fa360888-bbc0-4d2b-beea-67af1a4a4780';
+
+    try {
+      if (lat !== null && lng !== null && Number.isFinite(lat) && Number.isFinite(lng)) {
+        const url = `https://geocode-maps.yandex.ru/1.x/?apikey=${apiKey}&format=json&geocode=${lng},${lat}&results=1&lang=ru_RU`;
+        const r = await fetch(url);
+        if (!r.ok) {
+          res.json({ results: [] });
+          return;
+        }
+        const data = (await r.json()) as any;
+        const member = data.response?.GeoObjectCollection?.featureMember?.[0];
+        const geoObj = member?.GeoObject;
+        const addressText = geoObj?.name || geoObj?.description || 'г. Кандалакша';
+        const label = `г. Кандалакша, ${addressText}`.replace(/г\. Кандалакша,\s*г\. Кандалакша/, 'г. Кандалакша');
+        res.json({
+          outsideCity: false,
+          results: [{ label, lat, lng }],
+        });
+        return;
+      }
+
+      if (!q) {
+        res.json({ results: [] });
+        return;
+      }
+
+      const fullQuery = `Кандалакша, ${q}`;
+      const url = `https://geocode-maps.yandex.ru/1.x/?apikey=${apiKey}&format=json&geocode=${encodeURIComponent(fullQuery)}&results=6&lang=ru_RU`;
+      const r = await fetch(url);
+      if (!r.ok) {
+        res.json({ results: [] });
+        return;
+      }
+      const data = (await r.json()) as any;
+      const members = data.response?.GeoObjectCollection?.featureMember || [];
+      const results = members.map((m: any) => {
+        const posStr = m.GeoObject?.Point?.pos || '';
+        const [lon, latNum] = posStr.split(' ').map(Number);
+        const name = m.GeoObject?.name || '';
+        const desc = m.GeoObject?.description || '';
+        const label = `г. Кандалакша, ${name}${desc ? `, ${desc}` : ''}`.replace(/Кандалакша,\s*Кандалакша/, 'Кандалакша');
+        return {
+          label,
+          lat: latNum || 67.1566,
+          lng: lon || 32.4113,
+        };
+      });
+
+      res.json({ results });
+    } catch {
+      res.json({ results: [] });
+    }
+  });
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Piknik51 server running on http://0.0.0.0:${PORT}`);
+    startTelegramCallbackPoller();
+    startDailyTelegramReportScheduler();
+  });
+}
+
+startServer();
