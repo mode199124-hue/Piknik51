@@ -1,0 +1,27 @@
+name: Deploy to VPS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          password: ${{ secrets.VPS_PASSWORD }}
+          script: |
+            set -e
+            cd /var/www/piknik
+            git fetch origin main
+            git reset --hard origin/main
+            rm -rf public/setup-vps.sh public/assets/aistudio .aistudio
+            npm install --legacy-peer-deps --no-audit --no-fund
+            npm run build
+            pm2 restart piknik || pm2 start server.ts --name piknik
+            pm2 save
