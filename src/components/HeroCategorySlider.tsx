@@ -262,21 +262,21 @@ export function HeroCategorySlider({
 
       {/* Store addresses strip below hero (hidden once PWA is installed) */}
       {!isPwaInstalled && (
-        <div className="max-w-[1200px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6">
+        <div className="max-w-[1200px] mx-auto px-4 sm:px-6 lg:px-8 py-3 sm:py-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
             {STORE_INFO.addresses.map((addr) => (
               <div
                 key={addr.id}
-                className="flex items-center gap-4 rounded-xl border border-white/10 bg-[#141615] px-5 py-4 sm:px-6 sm:py-5"
+                className="flex items-center gap-3 rounded-lg border border-white/10 bg-[#141615] px-4 py-2.5 sm:px-5 sm:py-3"
               >
-                <div className="w-11 h-11 rounded-xl bg-[#FACC15]/15 border border-[#FACC15]/35 flex items-center justify-center text-[#FACC15] shrink-0">
-                  <MapPin className="w-5 h-5" />
+                <div className="w-8 h-8 rounded-lg bg-[#FACC15]/15 border border-[#FACC15]/35 flex items-center justify-center text-[#FACC15] shrink-0">
+                  <MapPin className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <div className="text-xs font-medium uppercase tracking-wider text-white/55">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-white/55">
                     г. Кандалакша · Магазин «Пикник»
                   </div>
-                  <div className="font-display text-xl sm:text-2xl lg:text-[26px] font-bold text-[#FACC15] tracking-tight leading-tight mt-0.5">
+                  <div className="font-display text-base sm:text-lg font-bold text-[#FACC15] tracking-tight leading-snug">
                     {addr.shortStreet}
                   </div>
                 </div>
