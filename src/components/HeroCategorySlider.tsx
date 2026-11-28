@@ -8,6 +8,10 @@ import heroSlideMeat from '../assets/images/hero_slide_meat_1795875496856.jpg';
 import heroSlideFish from '../assets/images/hero_slide_fish_1795875496507.jpg';
 import heroSlideDumplings from '../assets/images/hero_slide_dumplings_1795875497871.jpg';
 import heroSlideShashlyk from '../assets/images/hero_slide_shashlyk_1795875497241.jpg';
+import heroSlideMince from '../assets/images/hero_slide_mince_1795878708933.jpg';
+import heroSlidePoultry from '../assets/images/hero_slide_poultry_1795878709316.jpg';
+import heroSlideCheese from '../assets/images/hero_slide_cheese_1795878708839.jpg';
+import heroSlidePets from '../assets/images/hero_slide_pets_1795878710079.jpg';
 
 interface HeroCategorySliderProps {
   categories: Category[];
@@ -44,12 +48,17 @@ export function HeroCategorySlider({
     categories.length > 0
       ? categories.map((cat, idx) => {
           let img = heroSlideMeat;
-          if (cat.id === '19216' || cat.name.toLowerCase().includes('мясо')) img = heroSlideMeat;
-          else if (cat.id === '19204' || cat.name.toLowerCase().includes('рыба')) img = heroSlideFish;
-          else if (cat.id === '20068' || cat.name.toLowerCase().includes('пельмени')) img = heroSlideDumplings;
-          else if (cat.id === '19211' || cat.name.toLowerCase().includes('шашлык')) img = heroSlideShashlyk;
+          const nameLower = cat.name.toLowerCase();
+          if (cat.id === '19216' || nameLower.includes('мясо')) img = heroSlideMeat;
+          else if (cat.id === '19204' || nameLower.includes('рыба')) img = heroSlideFish;
+          else if (cat.id === '19211' || nameLower.includes('шашлык')) img = heroSlideShashlyk;
+          else if (cat.id === '20068' || nameLower.includes('пельмени')) img = heroSlideDumplings;
+          else if (cat.id === '38751' || nameLower.includes('фарш')) img = heroSlideMince;
+          else if (cat.id === '19203' || nameLower.includes('птиц')) img = heroSlidePoultry;
+          else if (cat.id === '19205' || nameLower.includes('бакалея') || nameLower.includes('сыр')) img = heroSlideCheese;
+          else if (cat.id === '19219' || nameLower.includes('питомц') || nameLower.includes('животн')) img = heroSlidePets;
           else {
-            const cycle = [heroSlideMeat, heroSlideShashlyk, heroSlideFish, heroSlideDumplings];
+            const cycle = [heroSlideMeat, heroSlideFish, heroSlideShashlyk, heroSlideDumplings, heroSlideMince, heroSlidePoultry, heroSlideCheese, heroSlidePets];
             img = cycle[idx % cycle.length];
           }
           return { ...cat, image: img };
