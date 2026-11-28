@@ -18,10 +18,17 @@ jobs:
           script: |
             set -e
             cd /var/www/piknik
+            echo ">>> 1. git reset"
             git fetch origin main
             git reset --hard origin/main
+            chmod -R u+w .aistudio 2>/dev/null || true
             rm -rf public/setup-vps.sh public/assets/aistudio .aistudio
-            npm install --legacy-peer-deps --no-audit --no-fund
+            echo ">>> 2. compress jpg"
+            compress-jpg --max=0 src/assets/images
+            echo ">>> 3. npm install"
+            NODE_OPTIONS="--dns-result-order=ipv4first" npm install --legacy-peer-deps --no-audit --no-fund
+            echo ">>> 4. npm run build"
             npm run build
+            echo ">>> 5. pm2 restart"
             pm2 restart piknik || pm2 start server.ts --name piknik
             pm2 save
