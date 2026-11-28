@@ -18,7 +18,7 @@ export function Footer({ isPwaInstalled = false, onOpenPrivacy, onOpenAdmin, onO
               {STORE_INFO.brand}
             </div>
             <p className="text-sm text-white/70 mt-2 max-w-[40ch] leading-relaxed">
-              Продуктовый магазин и служба доставки свежих продуктов по г. Кандалакша с 1995 года.
+              2Продуктовый магазин и служба доставки свежих продуктов по г. Кандалакша с 1995 года.
             </p>
             <div className="text-xs text-white/60 mt-3 tabular-nums">
               {LEGAL_REQUISITES.shortName} · ИНН {LEGAL_REQUISITES.inn} · ОГРНИП {LEGAL_REQUISITES.ogrnip}
