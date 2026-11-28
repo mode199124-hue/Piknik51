@@ -124,12 +124,7 @@ export function CatalogSection({
     >
       <div className="max-w-[1200px] mx-auto px-4 sm:px-6 lg:px-8">
         {/* Header & Search */}
-        <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-8">
-          <div>
-            <h2 className="font-display text-3xl sm:text-4xl font-semibold text-white tracking-tight">
-              Каталог продуктов
-            </h2>
-          </div>
+        <div className="flex flex-col md:flex-row md:items-end justify-end gap-6 mb-8">
 
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
             <div className="relative flex-1 sm:w-72">

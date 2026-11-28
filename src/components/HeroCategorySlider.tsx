@@ -4,6 +4,10 @@ import { AnimatePresence, motion } from 'motion/react';
 import { Category, Product, STORE_INFO } from '../types/store';
 import { ResilientImage } from './ResilientImage';
 import partnerFastfoodHero from '../assets/images/partner_fastfood_hero_1795770680718.jpg';
+import heroSlideMeat from '../assets/images/hero_slide_meat_1795875496856.jpg';
+import heroSlideFish from '../assets/images/hero_slide_fish_1795875496507.jpg';
+import heroSlideDumplings from '../assets/images/hero_slide_dumplings_1795875497871.jpg';
+import heroSlideShashlyk from '../assets/images/hero_slide_shashlyk_1795875497241.jpg';
 
 interface HeroCategorySliderProps {
   categories: Category[];
@@ -29,7 +33,7 @@ export function HeroCategorySlider({
     deliveryNote: 'Бесплатная доставка от 1500 ₽',
     subtitle:
       'Горячие пельмени, крафтовые бургеры, хот-доги, шаурма, купаты, закуски, морсы и десерты. Скидка 10% на самовывоз.',
-    image: partnerFastfoodHero,
+    image: heroSlideShashlyk,
     isPartner: true,
     order: 0,
   };
@@ -38,13 +42,24 @@ export function HeroCategorySlider({
     Category & { isPartner?: boolean; eyebrow?: string; location?: string; deliveryNote?: string }
   > =
     categories.length > 0
-      ? categories
+      ? categories.map((cat, idx) => {
+          let img = heroSlideMeat;
+          if (cat.id === '19216' || cat.name.toLowerCase().includes('мясо')) img = heroSlideMeat;
+          else if (cat.id === '19204' || cat.name.toLowerCase().includes('рыба')) img = heroSlideFish;
+          else if (cat.id === '20068' || cat.name.toLowerCase().includes('пельмени')) img = heroSlideDumplings;
+          else if (cat.id === '19211' || cat.name.toLowerCase().includes('шашлык')) img = heroSlideShashlyk;
+          else {
+            const cycle = [heroSlideMeat, heroSlideShashlyk, heroSlideFish, heroSlideDumplings];
+            img = cycle[idx % cycle.length];
+          }
+          return { ...cat, image: img };
+        })
       : [
           {
             id: '19216',
             name: 'Мясо и северная рыба',
             subtitle: 'Доставка свежих продуктов по г. Кандалакша в день заказа',
-            image: STORE_INFO.heroFallback,
+            image: heroSlideMeat,
             order: 1,
           },
         ];
