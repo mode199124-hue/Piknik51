@@ -507,7 +507,13 @@ export default function App() {
           compactTop={isAppMode}
           onChangeCategory={setActiveCategory}
           onSelectProduct={(product) => setSelectedProduct(product)}
-          onQuickAdd={(product) => setWeightPickerProduct(product)}
+          onQuickAdd={(product) => {
+            if (product.unit === 'шт') {
+              handleAddToCart(product);
+            } else {
+              setWeightPickerProduct(product);
+            }
+          }}
           onUpdateQuantity={handleUpdateQuantity}
           getProductQuantity={getProductQuantity}
         />

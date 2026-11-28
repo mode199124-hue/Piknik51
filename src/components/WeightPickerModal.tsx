@@ -151,8 +151,7 @@ export function WeightPickerModal({
           )}
 
           <div className="bg-[#0C0D0D] border border-white/10 rounded-xl p-4 space-y-4">
-            <div className="flex items-center justify-between text-xs text-white/65">
-              <span>{isWeighted ? 'Шаг изменения: 0,1 кг' : 'Шаг изменения: 1 шт'}</span>
+            <div className="flex items-center justify-end text-xs text-white/65">
               <span className="tabular-nums">
                 Итого:{' '}
                 <strong className="text-[#FACC15] text-sm">

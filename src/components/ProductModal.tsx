@@ -84,8 +84,7 @@ export function ProductModal({ product, onClose, onAddToCart }: ProductModalProp
             <div className="flex items-start justify-between gap-4">
               <div className="text-xs text-white/60">
                 {product.categoryName}
-                {product.subcategory ? ` · ${product.subcategory}` : ''}{' '}
-                <span aria-hidden="true">·</span> шаг {formatQuantity(step, product.unit)}
+                {product.subcategory ? ` · ${product.subcategory}` : ''}
               </div>
               <button
                 type="button"
@@ -166,7 +165,7 @@ export function ProductModal({ product, onClose, onAddToCart }: ProductModalProp
                       setQuantity((q) => Math.max(minOrd, Math.round((q - step) * 10) / 10))
                     }
                     aria-label="Уменьшить количество"
-                    className="w-11 h-11 flex items-center justify-center text-white hover:text-[#FACC15] rounded-l-lg transition-colors cursor-pointer"
+                    className="w-11 h-11 flex items-center justify-center text-white hover:text-[#FACC15] rounded-l-lg transition-transform active:scale-90 cursor-pointer"
                   >
                     <Minus className="w-4 h-4" />
                   </button>
@@ -177,7 +176,7 @@ export function ProductModal({ product, onClose, onAddToCart }: ProductModalProp
                     type="button"
                     onClick={() => setQuantity((q) => Math.round((q + step) * 10) / 10)}
                     aria-label="Увеличить количество"
-                    className="w-11 h-11 flex items-center justify-center text-white hover:text-[#FACC15] rounded-r-lg transition-colors cursor-pointer"
+                    className="w-11 h-11 flex items-center justify-center text-white hover:text-[#FACC15] rounded-r-lg transition-transform active:scale-90 cursor-pointer"
                   >
                     <Plus className="w-4 h-4" />
                   </button>
@@ -186,7 +185,7 @@ export function ProductModal({ product, onClose, onAddToCart }: ProductModalProp
                 <button
                   type="button"
                   onClick={handleAdd}
-                  className="w-full sm:flex-1 h-11 px-5 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                  className="w-full sm:flex-1 h-11 px-5 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] active:scale-95 transition-transform duration-150 flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap shadow-md"
                 >
                   {justAdded ? (
                     <>

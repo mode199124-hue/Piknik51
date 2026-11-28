@@ -1,4 +1,4 @@
-import { useEffect, useState, FormEvent } from 'react';
+import { useEffect, useState, FormEvent, useMemo } from 'react';
 import {
   X,
   Plus,
@@ -11,6 +11,7 @@ import {
   Calendar,
   Clock,
   RotateCcw,
+  AlertCircle,
 } from 'lucide-react';
 import {
   CartItem,
@@ -21,6 +22,7 @@ import {
   formatQuantity,
   getCartItemUnitPrice,
   getMoscowTimeInfo,
+  getNextDeliveryDays,
   getNextThreeDeliveryDays,
   getProductStep,
 } from '../types/store';
@@ -93,13 +95,16 @@ export function CartDrawer({
   onFinishTracking,
   onRefreshOrders,
 }: CartDrawerProps) {
-  const days = getNextThreeDeliveryDays();
-  const mskTime = getMoscowTimeInfo();
-  const initialProfile = loadSavedProfile();
-  const firstAvailableDay = days.find((d) => !d.disabled) || days[0];
-
   const [step, setStep] = useState<'cart' | 'checkout' | 'confirmed'>('cart');
   const [deliveryType, setDeliveryType] = useState<'delivery' | 'pickup'>('delivery');
+  const mskTime = getMoscowTimeInfo();
+  const days = useMemo(
+    () => getNextDeliveryDays(deliveryType, 4),
+    [deliveryType, mskTime.dateIso, mskTime.isAfter18],
+  );
+  const initialProfile = loadSavedProfile();
+  const firstAvailableDay = useMemo(() => days.find((d) => !d.disabled) || days[0], [days]);
+
   const [address, setAddress] = useState(initialProfile.address);
   const [apartment, setApartment] = useState(initialProfile.apartment);
   const [deliveryDate, setDeliveryDate] = useState(firstAvailableDay.value);
@@ -188,13 +193,22 @@ export function CartDrawer({
     }
   }, [defaultCustomerName, customerName]);
 
+  const todayDayObj = days.find((d) => d.isToday);
+  const todayIsSunday = todayDayObj?.isSunday ?? false;
+  const isSaturdayAfter18 = Boolean(
+    todayDayObj &&
+      !todayIsSunday &&
+      new Date(todayDayObj.value + 'T12:00:00Z').getUTCDay() === 6 &&
+      mskTime.isAfter18,
+  );
+
   useEffect(() => {
     if (!isOpen) return;
     const currentDay = days.find((d) => d.value === deliveryDate);
     if (!currentDay || currentDay.disabled) {
       setDeliveryDate(firstAvailableDay.value);
     }
-  }, [isOpen, mskTime.isAfter18, firstAvailableDay.value, deliveryDate, days]);
+  }, [isOpen, deliveryType, days, deliveryDate, firstAvailableDay.value]);
 
   if (!isOpen) return null;
 
@@ -230,6 +244,14 @@ export function CartDrawer({
       return;
     }
 
+    const selectedDayObj = days.find((d) => d.value === deliveryDate) || days[0];
+    if (deliveryType === 'delivery' && selectedDayObj.isSunday) {
+      setFormError(
+        'По воскресеньям доставка не осуществляется (выходной). Пожалуйста, выберите доставку на понедельник или другой рабочий день (пн–сб)!',
+      );
+      return;
+    }
+
     const normalizedAddress =
       deliveryType === 'delivery' && !address.toLowerCase().includes('кандалакша')
         ? `г. Кандалакша, ${address.trim()}`
@@ -237,7 +259,6 @@ export function CartDrawer({
 
     setSubmitting(true);
     try {
-      const selectedDayObj = days.find((d) => d.value === deliveryDate) || days[0];
       const res = await fetch('/api/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -250,6 +271,7 @@ export function CartDrawer({
           address: normalizedAddress,
           apartment: apartment.trim(),
           deliveryDate: selectedDayObj.label,
+          deliveryDateIso: selectedDayObj.value,
           deliverySlot,
           paymentMethod,
           cashChange: paymentMethod === 'cash' ? cashChange.trim() : '',
@@ -694,18 +716,44 @@ export function CartDrawer({
                   </div>
                 )}
 
-                {/* Delivery Day (3 days ahead) */}
+                {/* Delivery Day (up to 4 days ahead) */}
                 <div className="space-y-2">
                   <span className="flex items-center gap-1.5 text-xs font-medium text-white/75">
                     <Calendar className="w-3.5 h-3.5 text-[#FACC15]" />
                     <span>День {isPickup ? 'получения' : 'доставки'}</span>
                   </span>
-                  {mskTime.isAfter18 && (
-                    <div className="p-2.5 rounded-lg bg-[#FACC15]/10 border border-[#FACC15]/35 text-[11px] text-[#FACC15] leading-relaxed">
-                      После 18:00 МСК приём заказов на сегодня завершён — выберите доставку на завтра или другой день.
+
+                  {!isPickup && todayIsSunday && (
+                    <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs text-amber-200 leading-relaxed flex items-start gap-2.5">
+                      <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-semibold text-amber-300">Сегодня воскресенье — доставки нет</div>
+                        <div className="text-[11px] text-amber-200/90 mt-0.5">
+                          По воскресеньям курьерская служба не работает. Пожалуйста, выберите доставку на понедельник или другой рабочий день (пн–сб с 10:30 до 18:30).
+                        </div>
+                      </div>
                     </div>
                   )}
-                  <div className="grid grid-cols-3 gap-2">
+
+                  {!isPickup && !todayIsSunday && isSaturdayAfter18 && (
+                    <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs text-amber-200 leading-relaxed flex items-start gap-2.5">
+                      <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-semibold text-amber-300">Приём заказов на сегодня завершён</div>
+                        <div className="text-[11px] text-amber-200/90 mt-0.5">
+                          В воскресенье доставки нет (выходной). Ближайшая доступная доставка — в <strong>понедельник</strong> с 10:30 до 18:30.
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {mskTime.isAfter18 && !todayIsSunday && !isSaturdayAfter18 && (
+                    <div className="p-2.5 rounded-lg bg-[#FACC15]/10 border border-[#FACC15]/35 text-[11px] text-[#FACC15] leading-relaxed">
+                      После 18:00 МСК приём заказов на сегодня завершён — выберите доставку на завтра или другой рабочий день.
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {days.map((day) => {
                       const active = deliveryDate === day.value;
                       return (
@@ -713,31 +761,53 @@ export function CartDrawer({
                           key={day.value}
                           type="button"
                           disabled={day.disabled}
-                          onClick={() => !day.disabled && setDeliveryDate(day.value)}
-                          className={`px-2.5 py-2.5 rounded-lg border text-xs font-medium text-center transition-colors ${
+                          onClick={() => {
+                            if (day.disabled) {
+                              if (day.isSunday && !isPickup) {
+                                setFormError(
+                                  'По воскресеньям доставка не осуществляется (выходной). Пожалуйста, выберите доставку на понедельник или другой рабочий день (пн–сб)!',
+                                );
+                              } else if (day.isToday && mskTime.isAfter18) {
+                                setFormError('После 18:00 приём заказов на сегодня завершён. Выберите другой день.');
+                              }
+                              return;
+                            }
+                            setDeliveryDate(day.value);
+                            setFormError('');
+                          }}
+                          className={`px-2 py-2.5 rounded-lg border text-xs font-medium text-center transition-colors ${
                             day.disabled
-                              ? 'border-white/10 bg-[#121313] text-white/30 cursor-not-allowed opacity-60'
+                              ? 'border-white/10 bg-[#121313] text-white/30 cursor-not-allowed opacity-65'
                               : active
                                 ? 'border-[#FACC15] bg-[#FACC15] text-[#0C0D0D] font-semibold cursor-pointer'
                                 : 'border-white/15 bg-[#171918] text-white/80 hover:border-white/30 cursor-pointer'
                           }`}
                         >
-                          <div className="truncate">{day.label.split(',')[0]}</div>
+                          <div className="truncate font-semibold">{day.label.split(',')[0]}</div>
                           <div
-                            className={`text-[11px] mt-0.5 tabular-nums ${
+                            className={`text-[10px] sm:text-[11px] mt-0.5 tabular-nums ${
                               day.disabled
-                                ? 'text-white/25'
+                                ? day.isSunday && !isPickup
+                                  ? 'text-amber-400/90 font-medium'
+                                  : 'text-white/30'
                                 : active
                                   ? 'text-[#0C0D0D]/80'
                                   : 'text-white/55'
                             }`}
                           >
-                            {day.disabled ? 'после 18:00' : day.subLabel}
+                            {day.disabled ? day.subLabel : day.subLabel}
                           </div>
                         </button>
                       );
                     })}
                   </div>
+
+                  {!isPickup && (
+                    <div className="text-[11px] text-white/55 flex items-center gap-1.5 pt-0.5">
+                      <Clock className="w-3.5 h-3.5 text-[#FACC15] shrink-0" />
+                      <span>График доставки: Пн–Сб 10:30–18:30. <strong>Воскресенье — выходной (доставки нет).</strong></span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Delivery Time Slot (10:30 to 18:30) */}

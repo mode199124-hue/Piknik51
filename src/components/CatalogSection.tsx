@@ -307,9 +307,7 @@ export function CatalogSection({
                       <div>
                         <div className="flex items-center justify-between gap-2 text-xs text-white/55 mb-1.5">
                           <span className="truncate">
-                            {product.subcategory || product.categoryName}{' '}
-                            <span aria-hidden="true">·</span> шаг{' '}
-                            {formatQuantity(step, product.unit)}
+                            {product.subcategory || product.categoryName}
                           </span>
                           {product.tag && (
                             <span className="text-[#FACC15] font-semibold whitespace-nowrap shrink-0">
@@ -365,7 +363,7 @@ export function CatalogSection({
                               type="button"
                               onClick={() => onUpdateQuantity(product.id, -step)}
                               aria-label={`Уменьшить количество: ${product.name}`}
-                              className="w-10 h-10 flex items-center justify-center text-white hover:text-[#FACC15] rounded-l-lg transition-colors cursor-pointer"
+                              className="w-10 h-10 flex items-center justify-center text-white hover:text-[#FACC15] rounded-l-lg transition-transform active:scale-90 cursor-pointer"
                             >
                               <Minus className="w-4 h-4" />
                             </button>
@@ -376,7 +374,7 @@ export function CatalogSection({
                               type="button"
                               onClick={() => onUpdateQuantity(product.id, step)}
                               aria-label={`Увеличить количество: ${product.name}`}
-                              className="w-10 h-10 flex items-center justify-center text-white hover:text-[#FACC15] rounded-r-lg transition-colors cursor-pointer"
+                              className="w-10 h-10 flex items-center justify-center text-white hover:text-[#FACC15] rounded-r-lg transition-transform active:scale-90 cursor-pointer"
                             >
                               <Plus className="w-4 h-4" />
                             </button>
@@ -385,7 +383,7 @@ export function CatalogSection({
                           <button
                             type="button"
                             onClick={() => onQuickAdd(product)}
-                            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[40px] rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] active:scale-[0.98] transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+                            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[40px] rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] active:scale-90 transition-transform duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-md"
                           >
                             <Plus className="w-4 h-4 shrink-0" strokeWidth={2.2} />
                             <span>

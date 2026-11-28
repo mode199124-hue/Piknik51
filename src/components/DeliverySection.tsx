@@ -74,7 +74,7 @@ export function DeliverySection() {
                   Условия доставки и самовывоза
                 </h3>
                 <p className="text-xs text-white/65 mt-1">
-                  Ежедневно с 10:30 до 18:30 по г. Кандалакша
+                  Доставка: Пн–Сб с 10:30 до 18:30 (вс — выходной) · Самовывоз: ежедневно
                 </p>
               </div>
               <MapPin className="w-5 h-5 text-[#FACC15] shrink-0" strokeWidth={1.75} />
@@ -103,6 +103,12 @@ export function DeliverySection() {
             <div className="bg-[#0C0D0D] border border-white/10 rounded-xl p-5 space-y-4 text-sm">
               <div className="text-white/85 leading-relaxed">{activeOption.note}</div>
 
+              {selectedOptionId === 'city' && (
+                <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200/90 leading-relaxed">
+                  <strong>Важно:</strong> в воскресенье курьерская доставка не работает. Заказы, оформленные в воскресенье, доставляются в понедельник с 10:30 до 18:30.
+                </div>
+              )}
+
               <div className="grid grid-cols-3 gap-4 pt-3 border-t border-white/10">
                 <div>
                   <div className="text-xs text-white/60">Мин. заказ</div>
@@ -129,8 +135,8 @@ export function DeliverySection() {
               </div>
 
               <div className="pt-3 border-t border-white/10 text-xs text-white/70">
-                График работы и доставки:{' '}
-                <span className="text-white font-medium">{activeOption.timing}</span>
+                График {selectedOptionId === 'city' ? 'доставки' : 'работы'}:{' '}
+                <span className="text-[#FACC15] font-semibold">{activeOption.timing}</span>
               </div>
             </div>
 

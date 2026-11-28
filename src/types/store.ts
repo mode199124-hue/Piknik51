@@ -118,6 +118,7 @@ export interface Order {
   address: string;
   apartment?: string;
   deliveryDate: string;
+  deliveryDateIso?: string;
   deliverySlot: string;
   paymentMethod: 'card' | 'cash';
   cashChange?: string;
@@ -169,6 +170,7 @@ export const STORE_INFO = {
   phone: '+7 (911) 063-47-85',
   phoneHref: 'tel:+79110634785',
   hours: 'Ежедневно с 10:30 до 18:30',
+  deliveryHours: 'Пн–Сб с 10:30 до 18:30 (воскресенье — выходной)',
   minDeliveryOrder: 1000,
   deliveryFee: 200,
   freeDeliveryFrom: 1500,
@@ -226,8 +228,8 @@ export const DELIVERY_OPTIONS: DeliveryOption[] = [
     minOrder: 1000,
     deliveryFee: 200,
     freeFrom: 1500,
-    timing: 'Ежедневно с 10:30 до 18:30 · на 3 дня вперёд',
-    note: 'Доставка по г. Кандалакша — 200 ₽, бесплатно при заказе от 1 500 ₽.',
+    timing: 'Пн–Сб с 10:30 до 18:30 · Воскресенье — выходной',
+    note: 'Доставка по г. Кандалакша — 200 ₽, бесплатно от 1 500 ₽. По воскресеньям доставка не осуществляется.',
   },
   {
     id: 'pickup',
@@ -286,13 +288,20 @@ export function getMoscowTimeInfo(): {
   };
 }
 
-export function getNextThreeDeliveryDays(): Array<{
+export interface DeliveryDayOption {
   value: string;
   label: string;
   subLabel: string;
   isToday: boolean;
+  isSunday: boolean;
   disabled: boolean;
-}> {
+  disabledReason?: string;
+}
+
+export function getNextDeliveryDays(
+  deliveryType: 'delivery' | 'pickup' = 'delivery',
+  dayCount: number = 4,
+): DeliveryDayOption[] {
   const msk = getMoscowTimeInfo();
   const formatter = new Intl.DateTimeFormat('ru-RU', {
     timeZone: 'Europe/Moscow',
@@ -304,35 +313,62 @@ export function getNextThreeDeliveryDays(): Array<{
     weekday: 'short',
   });
 
-  const results: Array<{
-    value: string;
-    label: string;
-    subLabel: string;
-    isToday: boolean;
-    disabled: boolean;
-  }> = [];
-
+  const results: DeliveryDayOption[] = [];
   // Base UTC noon of Moscow calendar date to step days safely without DST/timezone drift
   const baseNoonUtc = Date.UTC(msk.year, msk.month - 1, msk.day, 12, 0, 0);
 
-  for (let offset = 0; offset < 3; offset++) {
+  for (let offset = 0; offset < dayCount; offset++) {
     const d = new Date(baseNoonUtc + offset * 24 * 60 * 60 * 1000);
     const yyyy = d.getUTCFullYear();
     const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
     const dd = String(d.getUTCDate()).padStart(2, '0');
     const localIso = `${yyyy}-${mm}-${dd}`;
     const dateText = formatter.format(d);
-    const prefix = offset === 0 ? 'Сегодня' : offset === 1 ? 'Завтра' : weekdayFmt.format(d);
+    const isSunday = d.getUTCDay() === 0;
     const isToday = offset === 0;
+    const isTomorrow = offset === 1;
+
+    let prefix = isToday ? 'Сегодня' : isTomorrow ? 'Завтра' : weekdayFmt.format(d);
+    if (isSunday) {
+      if (isToday) prefix = 'Сегодня (вс)';
+      else if (isTomorrow) prefix = 'Завтра (вс)';
+      else prefix = 'Вс';
+    }
+
+    let disabled = false;
+    let disabledReason = '';
+    let subLabel = dateText;
+
+    if (isToday && msk.isAfter18) {
+      disabled = true;
+      disabledReason = 'после 18:00';
+      subLabel = 'после 18:00';
+    }
+
+    if (deliveryType === 'delivery' && isSunday) {
+      disabled = true;
+      disabledReason = 'вс — нет доставки';
+      subLabel = 'нет доставки';
+    }
+
     results.push({
       value: localIso,
       label: `${prefix}, ${dateText}`,
-      subLabel: dateText,
+      subLabel,
       isToday,
-      disabled: isToday && msk.isAfter18,
+      isSunday,
+      disabled,
+      disabledReason,
     });
   }
+
   return results;
+}
+
+export function getNextThreeDeliveryDays(
+  deliveryType: 'delivery' | 'pickup' = 'delivery',
+): DeliveryDayOption[] {
+  return getNextDeliveryDays(deliveryType, 4);
 }
 
 export function formatPrice(value: number): string {

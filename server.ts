@@ -92,6 +92,7 @@ export interface OrderRecord {
   address: string;
   apartment?: string;
   deliveryDate: string;
+  deliveryDateIso?: string;
   deliverySlot: string;
   paymentMethod: 'card' | 'cash';
   cashChange?: string;
@@ -1834,15 +1835,50 @@ async function startServer() {
       deliveryDateStr.toLowerCase().startsWith('сегодня') ||
       deliveryDateStr === mskDateIso;
 
+    const deliveryType = body.deliveryType === 'pickup' ? 'pickup' : 'delivery';
+
+    // Disallow Sunday for delivery
+    if (deliveryType === 'delivery') {
+      let isSunday = false;
+      const lowerDate = deliveryDateStr.toLowerCase();
+      if (
+        lowerDate.includes('воскресень') ||
+        lowerDate.includes('(вс)') ||
+        lowerDate.includes('вс,') ||
+        lowerDate.startsWith('вс ')
+      ) {
+        isSunday = true;
+      }
+      const isoCandidate = String(body.deliveryDateIso || (isOrderForToday ? mskDateIso : '')).trim();
+      if (isoCandidate && /^\d{4}-\d{2}-\d{2}$/.test(isoCandidate)) {
+        const [y, m, d] = isoCandidate.split('-').map(Number);
+        const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+        if (dt.getUTCDay() === 0) isSunday = true;
+      } else if (isOrderForToday) {
+        const todayNoon = new Date(Date.UTC(mskGet('year'), mskGet('month') - 1, mskGet('day'), 12, 0, 0));
+        if (todayNoon.getUTCDay() === 0) isSunday = true;
+      }
+
+      if (isSunday) {
+        res.status(400).json({
+          error:
+            'По воскресеньям доставка не осуществляется (выходной день). Пожалуйста, выберите доставку на понедельник или другой рабочий день (пн–сб с 10:30 до 18:30)!',
+        });
+        return;
+      }
+    }
+
     if (mskHour >= 18 && isOrderForToday) {
+      const todayNoon = new Date(Date.UTC(mskGet('year'), mskGet('month') - 1, mskGet('day'), 12, 0, 0));
+      const nextDayPrompt =
+        deliveryType === 'delivery' && todayNoon.getUTCDay() === 6
+          ? 'Прием заказов на сегодня завершен, а в воскресенье доставки нет. Пожалуйста, выберите дату доставки на понедельник!'
+          : 'Прием заказов на сегодня завершен (работаем до 18:00 МСК). Выберите дату доставки на завтра!';
       res.status(400).json({
-        error:
-          'Прием заказов на сегодня завершен (работаем до 18:00 МСК). Выберите завтрашнюю дату доставки!',
+        error: nextDayPrompt,
       });
       return;
     }
-
-    const deliveryType = body.deliveryType === 'pickup' ? 'pickup' : 'delivery';
     const sanitizedItems: OrderItemRecord[] = body.items.map((item) => {
       const liveProduct = db.products.find((p) => p.id === item.productId);
       const matchedVariant =
@@ -1919,6 +1955,7 @@ async function startServer() {
       address: body.address.trim(),
       apartment: body.apartment?.trim() || '',
       deliveryDate: body.deliveryDate || '',
+      deliveryDateIso: body.deliveryDateIso || '',
       deliverySlot: body.deliverySlot || '10:30 – 12:30',
       paymentMethod: body.paymentMethod === 'cash' ? 'cash' : 'card',
       cashChange: body.paymentMethod === 'cash' && typeof body.cashChange === 'string' ? body.cashChange.trim() : '',
