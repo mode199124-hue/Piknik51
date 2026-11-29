@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CartItem,
   Category,
@@ -29,6 +29,8 @@ import { useMiniApp } from './hooks/useMiniApp';
 
 const CART_STORAGE_KEY = 'piknik51_cart_v2';
 const MY_ORDER_REFS_KEY = 'piknik51_my_order_refs_v2';
+const VISITOR_ID_STORAGE_KEY = 'piknik_visitor_id_v1';
+const VISIT_PING_SESSION_KEY = 'piknik_visit_ping_ts';
 
 interface MyOrderRef {
   id: string;
@@ -127,6 +129,66 @@ export default function App() {
     onBack: handleMiniAppBack,
   });
   const isAppMode = isPwaInstalled || isMiniApp;
+
+  const hasTrackedVisitRef = useRef(false);
+  const platformSnapshotRef = useRef<'web' | 'pwa' | 'telegram' | 'max'>('web');
+  platformSnapshotRef.current =
+    miniAppPlatform === 'telegram'
+      ? 'telegram'
+      : miniAppPlatform === 'max'
+        ? 'max'
+        : isPwaInstalled
+          ? 'pwa'
+          : 'web';
+
+  useEffect(() => {
+    if (hasTrackedVisitRef.current || isAdminLocation()) return;
+
+    const timer = window.setTimeout(() => {
+      if (hasTrackedVisitRef.current || isAdminLocation()) return;
+      try {
+        const lastPingRaw = sessionStorage.getItem(VISIT_PING_SESSION_KEY);
+        const lastPing = lastPingRaw ? Number(lastPingRaw) : 0;
+        if (lastPing && Date.now() - lastPing < 5000) {
+          hasTrackedVisitRef.current = true;
+          return;
+        }
+        sessionStorage.setItem(VISIT_PING_SESSION_KEY, String(Date.now()));
+      } catch {
+        // Ignore sessionStorage errors
+      }
+
+      hasTrackedVisitRef.current = true;
+
+      let visitorId = '';
+      try {
+        visitorId = localStorage.getItem(VISITOR_ID_STORAGE_KEY) || '';
+        if (!/^[a-zA-Z0-9_-]{6,64}$/.test(visitorId)) {
+          visitorId =
+            typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+              ? crypto.randomUUID()
+              : `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+          localStorage.setItem(VISITOR_ID_STORAGE_KEY, visitorId);
+        }
+      } catch {
+        visitorId = '';
+      }
+
+      void fetch('/api/analytics/visit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          visitorId: visitorId || undefined,
+          platform: platformSnapshotRef.current,
+        }),
+        keepalive: true,
+      }).catch(() => {
+        // Ignore transient analytics failures
+      });
+    }, 800);
+
+    return () => window.clearTimeout(timer);
+  }, []);
 
   const refreshStore = useCallback(async () => {
     try {

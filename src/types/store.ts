@@ -155,6 +155,46 @@ export interface StoreSettings {
   announcementLinkUrl: string;
 }
 
+export interface DailyVisitStats {
+  dateIso: string;
+  views: number;
+  uniqueVisitors: number;
+  platforms: {
+    web: number;
+    pwa: number;
+    telegram: number;
+    max: number;
+  };
+}
+
+export interface VisitAnalyticsSummary {
+  period: {
+    uniqueVisitors: number;
+    totalViews: number;
+    platforms: {
+      web: number;
+      pwa: number;
+      telegram: number;
+      max: number;
+    };
+    daily: DailyVisitStats[];
+  };
+  today: {
+    dateIso: string;
+    uniqueVisitors: number;
+    views: number;
+  };
+  yesterday: {
+    dateIso: string;
+    uniqueVisitors: number;
+    views: number;
+  };
+  allTime: {
+    uniqueVisitors: number;
+    totalViews: number;
+  };
+}
+
 export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   announcementEnabled: false,
   announcementText: '🔥 Горячие пельмени, бургеры, хот-доги и шаурма с доставкой в Кандалакше!',
@@ -374,3 +414,130 @@ export function getNextThreeDeliveryDays(
 export function formatPrice(value: number): string {
   return `${new Intl.NumberFormat('ru-RU').format(value)} ₽`;
 }
+
+export interface SavedAddress {
+  id: string;
+  label?: string;
+  address: string;
+  apartment?: string;
+  lat?: number;
+  lng?: number;
+}
+
+export const SAVED_ADDRESSES_KEY = 'piknik51_saved_addresses_v1';
+const LEGACY_PROFILE_KEY = 'piknik51_customer_profile_v1';
+
+function normalizeAddrPart(val?: string): string {
+  return (val || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function isPickupStoreAddress(addr: string): boolean {
+  const norm = normalizeAddrPart(addr);
+  return STORE_INFO.addresses.some((s) => normalizeAddrPart(s.street) === norm);
+}
+
+export function loadSavedAddresses(): SavedAddress[] {
+  try {
+    const raw = localStorage.getItem(SAVED_ADDRESSES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (item): item is SavedAddress =>
+            Boolean(item && typeof item.id === 'string' && typeof item.address === 'string' && item.address.trim()),
+        );
+      }
+    }
+
+    // Seed once from legacy single-address profile if present
+    const legacyRaw = localStorage.getItem(LEGACY_PROFILE_KEY);
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw) as { address?: string; apartment?: string };
+      const addr = typeof legacy.address === 'string' ? legacy.address.trim() : '';
+      const apt = typeof legacy.apartment === 'string' ? legacy.apartment.trim() : '';
+      if (addr && !isPickupStoreAddress(addr)) {
+        const seeded: SavedAddress[] = [
+          {
+            id: `addr_${Date.now().toString(36)}`,
+            address: addr,
+            ...(apt ? { apartment: apt } : {}),
+          },
+        ];
+        localStorage.setItem(SAVED_ADDRESSES_KEY, JSON.stringify(seeded));
+        return seeded;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return [];
+}
+
+export function upsertSavedAddress(input: {
+  address: string;
+  apartment?: string;
+  label?: string;
+  lat?: number;
+  lng?: number;
+}): SavedAddress[] {
+  const cleanAddr = input.address.trim();
+  const cleanApt = (input.apartment || '').trim();
+  const cleanLabel = (input.label || '').trim();
+  if (!cleanAddr || isPickupStoreAddress(cleanAddr)) {
+    return loadSavedAddresses();
+  }
+
+  const current = loadSavedAddresses();
+  const normAddr = normalizeAddrPart(cleanAddr);
+  const normApt = normalizeAddrPart(cleanApt);
+
+  const existingIdx = current.findIndex(
+    (item) =>
+      normalizeAddrPart(item.address) === normAddr &&
+      normalizeAddrPart(item.apartment) === normApt,
+  );
+
+  let next: SavedAddress[];
+  if (existingIdx !== -1) {
+    const existing = current[existingIdx];
+    const updated: SavedAddress = {
+      ...existing,
+      address: cleanAddr,
+      ...(cleanApt ? { apartment: cleanApt } : { apartment: undefined }),
+      ...(cleanLabel ? { label: cleanLabel } : {}),
+      ...(typeof input.lat === 'number' && typeof input.lng === 'number'
+        ? { lat: input.lat, lng: input.lng }
+        : {}),
+    };
+    next = [updated, ...current.filter((_, idx) => idx !== existingIdx)];
+  } else {
+    const created: SavedAddress = {
+      id: `addr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      address: cleanAddr,
+      ...(cleanApt ? { apartment: cleanApt } : {}),
+      ...(cleanLabel ? { label: cleanLabel } : {}),
+      ...(typeof input.lat === 'number' && typeof input.lng === 'number'
+        ? { lat: input.lat, lng: input.lng }
+        : {}),
+    };
+    next = [created, ...current].slice(0, 8);
+  }
+
+  try {
+    localStorage.setItem(SAVED_ADDRESSES_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
+}
+
+export function removeSavedAddress(id: string): SavedAddress[] {
+  const next = loadSavedAddresses().filter((item) => item.id !== id);
+  try {
+    localStorage.setItem(SAVED_ADDRESSES_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
+}
+

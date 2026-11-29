@@ -1,4 +1,4 @@
-import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   Plus,
@@ -20,6 +20,8 @@ import {
   Megaphone,
   Copy,
   Send,
+  Users,
+  TrendingUp,
 } from 'lucide-react';
 import {
   Category,
@@ -28,6 +30,7 @@ import {
   Product,
   ProductVariant,
   StoreSettings,
+  VisitAnalyticsSummary,
   formatPrice,
   formatQuantity,
   normalizeSearchText,
@@ -172,6 +175,31 @@ export function AdminPanelModal({
   const [statsPreset, setStatsPreset] = useState<StatsPreset>('all');
   const [statsFrom, setStatsFrom] = useState<string>('');
   const [statsTo, setStatsTo] = useState<string>('');
+  const [visitAnalytics, setVisitAnalytics] = useState<VisitAnalyticsSummary | null>(null);
+  const statsRangeRef = useRef({ from: statsFrom, to: statsTo });
+  statsRangeRef.current = { from: statsFrom, to: statsTo };
+
+  const fetchAdminAnalytics = useCallback(
+    async (fromDate?: string, toDate?: string, tokenOverride?: string | null) => {
+      const token = tokenOverride !== undefined ? tokenOverride : adminTokenRef.current;
+      const params = new URLSearchParams();
+      if (fromDate) params.set('from', fromDate);
+      if (toDate) params.set('to', toDate);
+      const qs = params.toString();
+      try {
+        const res = await fetch(`/api/admin/analytics${qs ? `?${qs}` : ''}`, {
+          credentials: 'include',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as VisitAnalyticsSummary;
+        setVisitAnalytics(data);
+      } catch {
+        // Keep current analytics
+      }
+    },
+    [],
+  );
 
   // Store settings draft (announcement banner)
   const [settingsDraft, setSettingsDraft] = useState<StoreSettings>(settings);
@@ -218,6 +246,27 @@ export function AdminPanelModal({
     };
   }, [statsFilteredOrders]);
 
+  const ordersByMoscowDateMap = useMemo(() => {
+    const map = new Map<string, { valid: number; revenue: number }>();
+    const mskFormatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Europe/Moscow',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    for (const order of orders) {
+      if (order.status === 'Отменён') continue;
+      const d = new Date(order.createdAt);
+      if (Number.isNaN(d.getTime())) continue;
+      const mskIso = mskFormatter.format(d);
+      const prev = map.get(mskIso) || { valid: 0, revenue: 0 };
+      prev.valid += 1;
+      prev.revenue += Number(order.total) || 0;
+      map.set(mskIso, prev);
+    }
+    return map;
+  }, [orders]);
+
   // Check admin session status whenever modal opens
   useEffect(() => {
     if (!isOpen) return;
@@ -238,6 +287,11 @@ export function AdminPanelModal({
         setPasswordConfigured(data.passwordConfigured !== false);
         if (isAuthed) {
           void onRefreshOrders(adminTokenRef.current);
+          void fetchAdminAnalytics(
+            statsRangeRef.current.from,
+            statsRangeRef.current.to,
+            adminTokenRef.current,
+          );
         }
       })
       .catch(() => {
@@ -251,18 +305,30 @@ export function AdminPanelModal({
     return () => {
       active = false;
     };
-  }, [isOpen, onRefreshOrders]);
+  }, [isOpen, onRefreshOrders, fetchAdminAnalytics]);
 
   // Keep orders and statistics up to date when viewing Orders or Stats tabs
   useEffect(() => {
     if (!isOpen || !authenticated) return;
     if (tab !== 'orders' && tab !== 'stats') return;
     void onRefreshOrders(adminTokenRef.current);
+    if (tab === 'stats') {
+      void fetchAdminAnalytics(statsRangeRef.current.from, statsRangeRef.current.to);
+    }
     const timer = window.setInterval(() => {
       void onRefreshOrders(adminTokenRef.current);
+      if (tab === 'stats') {
+        void fetchAdminAnalytics(statsRangeRef.current.from, statsRangeRef.current.to);
+      }
     }, 6000);
     return () => window.clearInterval(timer);
-  }, [isOpen, authenticated, tab, onRefreshOrders]);
+  }, [isOpen, authenticated, tab, onRefreshOrders, fetchAdminAnalytics]);
+
+  // Refresh visit analytics immediately when stats date filter changes
+  useEffect(() => {
+    if (!isOpen || !authenticated || tab !== 'stats') return;
+    void fetchAdminAnalytics(statsFrom, statsTo);
+  }, [isOpen, authenticated, tab, statsFrom, statsTo, fetchAdminAnalytics]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -306,8 +372,11 @@ export function AdminPanelModal({
   const handleManualOrdersRefresh = async () => {
     setRefreshingOrders(true);
     try {
-      await onRefreshOrders(adminTokenRef.current);
-      notify('Данные заказов обновлены');
+      await Promise.all([
+        onRefreshOrders(adminTokenRef.current),
+        fetchAdminAnalytics(statsFrom, statsTo, adminTokenRef.current),
+      ]);
+      notify('Данные и аналитика обновлены');
     } finally {
       setRefreshingOrders(false);
     }
@@ -359,7 +428,10 @@ export function AdminPanelModal({
       setPasswordConfigured(true);
       setPasswordInput('');
       setPasswordConfirm('');
-      await onRefreshOrders(nextToken);
+      await Promise.all([
+        onRefreshOrders(nextToken),
+        fetchAdminAnalytics(statsRangeRef.current.from, statsRangeRef.current.to, nextToken),
+      ]);
     } catch {
       setAuthError('Ошибка соединения с сервером');
     } finally {
@@ -760,6 +832,7 @@ export function AdminPanelModal({
         throw new Error(err.error || 'Не удалось отправить отчёт за день');
       }
       notify('Итоговый отчёт за сегодня отправлен');
+      void fetchAdminAnalytics(statsFrom, statsTo);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Ошибка отправки отчёта');
     } finally {
@@ -1795,7 +1868,7 @@ export function AdminPanelModal({
                       </div>
                     </div>
                     <p className="text-[11px] text-white/55">
-                      Автоматический отчёт (выполненные, отменённые и общая сумма за день) формируется ежедневно в <strong className="text-white/80">20:00 МСК</strong>.
+                      Автоматический отчёт (выполненные, отменённые заказы, сумма и посещаемость сайта за день) формируется ежедневно в <strong className="text-white/80">20:00 МСК</strong>.
                     </p>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
@@ -1840,7 +1913,7 @@ export function AdminPanelModal({
                     </div>
                   </div>
 
-                  {/* KPI Summary Cards */}
+                  {/* KPI Summary Cards: Orders */}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div className="rounded-xl border border-white/10 bg-[#171918] p-4">
                       <div className="text-xs text-white/60">Количество заказов</div>
@@ -1875,6 +1948,135 @@ export function AdminPanelModal({
                       </div>
                     </div>
                   </div>
+
+                  {/* KPI Summary Cards: Website Visit Analytics */}
+                  {(() => {
+                    const uniqueVisitors = visitAnalytics?.period.uniqueVisitors ?? 0;
+                    const totalViews = visitAnalytics?.period.totalViews ?? 0;
+                    const conversionPct =
+                      uniqueVisitors > 0
+                        ? ((orderStats.validCount / uniqueVisitors) * 100).toFixed(1)
+                        : '0';
+                    const platforms = visitAnalytics?.period.platforms;
+                    const sourceParts: string[] = [];
+                    if (platforms) {
+                      if (platforms.web > 0) sourceParts.push(`Сайт: ${platforms.web}`);
+                      if (platforms.pwa > 0) sourceParts.push(`Приложение: ${platforms.pwa}`);
+                      if (platforms.telegram > 0) sourceParts.push(`Telegram: ${platforms.telegram}`);
+                      if (platforms.max > 0) sourceParts.push(`MAX: ${platforms.max}`);
+                    }
+                    const dailyList = visitAnalytics?.period.daily ?? [];
+
+                    return (
+                      <div className="space-y-3">
+                        <h3 className="text-sm font-semibold text-white">
+                          Посещаемость сайта (МСК)
+                        </h3>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <div className="rounded-xl border border-white/10 bg-[#171918] p-4">
+                            <div className="flex items-center justify-between gap-2 text-xs text-white/60">
+                              <span>Уникальные посетители</span>
+                              <Users className="w-3.5 h-3.5 text-[#FACC15]" />
+                            </div>
+                            <div className="text-2xl font-bold text-white tabular-nums mt-1">
+                              {uniqueVisitors}
+                            </div>
+                            <div className="text-[11px] text-white/55 mt-1 tabular-nums">
+                              Сегодня: {visitAnalytics?.today.uniqueVisitors ?? 0} · Вчера:{' '}
+                              {visitAnalytics?.yesterday.uniqueVisitors ?? 0}
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl border border-white/10 bg-[#171918] p-4">
+                            <div className="flex items-center justify-between gap-2 text-xs text-white/60">
+                              <span>Просмотры страниц</span>
+                              <Eye className="w-3.5 h-3.5 text-[#FACC15]" />
+                            </div>
+                            <div className="text-2xl font-bold text-white tabular-nums mt-1">
+                              {totalViews}
+                            </div>
+                            <div className="text-[11px] text-white/55 mt-1 tabular-nums">
+                              За всё время: {visitAnalytics?.allTime.totalViews ?? 0}
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl border border-white/10 bg-[#171918] p-4">
+                            <div className="flex items-center justify-between gap-2 text-xs text-white/60">
+                              <span>Конверсия в заказ</span>
+                              <TrendingUp className="w-3.5 h-3.5 text-[#FACC15]" />
+                            </div>
+                            <div className="text-2xl font-bold text-[#FACC15] tabular-nums mt-1">
+                              {conversionPct}%
+                            </div>
+                            <div className="text-[11px] text-white/55 mt-1 tabular-nums truncate">
+                              {sourceParts.length > 0
+                                ? sourceParts.join(' · ')
+                                : 'Источники появятся после визитов'}
+                            </div>
+                          </div>
+                        </div>
+
+                        {dailyList.length > 0 && (
+                          <div className="rounded-xl border border-white/10 bg-[#171918] overflow-hidden">
+                            <div className="px-4 py-2.5 border-b border-white/10 text-xs font-semibold text-white/80">
+                              Посещаемость и заказы по дням
+                            </div>
+                            <div className="divide-y divide-white/10 max-h-64 overflow-y-auto">
+                              {dailyList.map((day) => {
+                                const [yyyy, mm, dd] = day.dateIso.split('-');
+                                const displayDay =
+                                  yyyy && mm && dd ? `${dd}.${mm}.${yyyy}` : day.dateIso;
+                                const dayOrders = ordersByMoscowDateMap.get(day.dateIso);
+                                const daySources: string[] = [];
+                                if (day.platforms.web > 0) daySources.push(`Сайт ${day.platforms.web}`);
+                                if (day.platforms.pwa > 0) daySources.push(`PWA ${day.platforms.pwa}`);
+                                if (day.platforms.telegram > 0)
+                                  daySources.push(`TG ${day.platforms.telegram}`);
+                                if (day.platforms.max > 0) daySources.push(`MAX ${day.platforms.max}`);
+
+                                return (
+                                  <div
+                                    key={day.dateIso}
+                                    className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                                  >
+                                    <div className="flex items-center gap-3">
+                                      <span className="font-semibold text-white tabular-nums">
+                                        {displayDay}
+                                      </span>
+                                      {daySources.length > 0 && (
+                                        <span className="text-[11px] text-white/50 tabular-nums">
+                                          {daySources.join(' · ')}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-3 sm:gap-4 tabular-nums">
+                                      <span className="text-white/75">
+                                        Посетители:{' '}
+                                        <strong className="text-white">{day.uniqueVisitors}</strong>
+                                      </span>
+                                      <span className="text-white/75">
+                                        Просмотры: <strong className="text-white">{day.views}</strong>
+                                      </span>
+                                      <span className="text-white/75">
+                                        Заказы:{' '}
+                                        <strong className="text-[#FACC15]">
+                                          {dayOrders ? dayOrders.valid : 0}
+                                        </strong>
+                                        {dayOrders && dayOrders.revenue > 0
+                                          ? ` (${formatPrice(dayOrders.revenue)})`
+                                          : ''}
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* Filtered Order History */}
                   <div className="space-y-3">

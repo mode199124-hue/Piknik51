@@ -284,6 +284,18 @@ const DEFAULT_SETTINGS: StoreSettingsRecord = {
   announcementLinkUrl: 'https://edaknd.ru',
 };
 
+export interface DailyVisitRecord {
+  dateIso: string;
+  views: number;
+  visitorIds: string[];
+  platforms: {
+    web: number;
+    pwa: number;
+    telegram: number;
+    max: number;
+  };
+}
+
 interface StoreDatabase {
   categories: CategoryRecord[];
   products: ProductRecord[];
@@ -293,6 +305,7 @@ interface StoreDatabase {
   lastDailyReportDate?: string;
   phoneToTelegramChat?: Record<string, string>;
   phoneToMaxChat?: Record<string, string>;
+  visitAnalytics?: Record<string, DailyVisitRecord>;
 }
 
 function normalizeSettings(raw?: Partial<StoreSettingsRecord>): StoreSettingsRecord {
@@ -329,6 +342,7 @@ function loadStore(): StoreDatabase {
           settings: normalizeSettings(parsed.settings),
           phoneToTelegramChat: parsed.phoneToTelegramChat || {},
           phoneToMaxChat: parsed.phoneToMaxChat || {},
+          visitAnalytics: parsed.visitAnalytics && typeof parsed.visitAnalytics === 'object' ? parsed.visitAnalytics : {},
           ...(typeof parsed.telegramUpdateOffset === 'number'
             ? { telegramUpdateOffset: parsed.telegramUpdateOffset }
             : {}),
@@ -1208,6 +1222,91 @@ function getMoscowDateTimeParts(date = new Date()): {
   };
 }
 
+function computeVisitAnalyticsSummary(
+  db: StoreDatabase,
+  fromDate?: string,
+  toDate?: string,
+) {
+  const analytics = db.visitAnalytics || {};
+  const todayIso = getMoscowDateTimeParts().dateIso;
+  const yesterdayDt = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const yesterdayIso = getMoscowDateTimeParts(yesterdayDt).dateIso;
+
+  const allEntries = Object.values(analytics)
+    .filter((rec) => rec && typeof rec.dateIso === 'string')
+    .sort((a, b) => b.dateIso.localeCompare(a.dateIso));
+
+  const allUniqueSet = new Set<string>();
+  let allViews = 0;
+  for (const rec of allEntries) {
+    allViews += Number(rec.views) || 0;
+    for (const vid of rec.visitorIds || []) {
+      allUniqueSet.add(vid);
+    }
+  }
+
+  const periodEntries = allEntries.filter((rec) => {
+    if (fromDate && rec.dateIso < fromDate) return false;
+    if (toDate && rec.dateIso > toDate) return false;
+    return true;
+  });
+
+  const periodUniqueSet = new Set<string>();
+  let periodViews = 0;
+  const platforms = { web: 0, pwa: 0, telegram: 0, max: 0 };
+
+  const daily = periodEntries.map((rec) => {
+    const recViews = Number(rec.views) || 0;
+    const recVisitors = Array.isArray(rec.visitorIds) ? rec.visitorIds : [];
+    const recPlatforms = {
+      web: Number(rec.platforms?.web) || 0,
+      pwa: Number(rec.platforms?.pwa) || 0,
+      telegram: Number(rec.platforms?.telegram) || 0,
+      max: Number(rec.platforms?.max) || 0,
+    };
+    periodViews += recViews;
+    platforms.web += recPlatforms.web;
+    platforms.pwa += recPlatforms.pwa;
+    platforms.telegram += recPlatforms.telegram;
+    platforms.max += recPlatforms.max;
+    for (const vid of recVisitors) {
+      periodUniqueSet.add(vid);
+    }
+    return {
+      dateIso: rec.dateIso,
+      views: recViews,
+      uniqueVisitors: recVisitors.length,
+      platforms: recPlatforms,
+    };
+  });
+
+  const todayRec = analytics[todayIso];
+  const yesterdayRec = analytics[yesterdayIso];
+
+  return {
+    period: {
+      uniqueVisitors: periodUniqueSet.size,
+      totalViews: periodViews,
+      platforms,
+      daily,
+    },
+    today: {
+      dateIso: todayIso,
+      uniqueVisitors: Array.isArray(todayRec?.visitorIds) ? todayRec.visitorIds.length : 0,
+      views: Number(todayRec?.views) || 0,
+    },
+    yesterday: {
+      dateIso: yesterdayIso,
+      uniqueVisitors: Array.isArray(yesterdayRec?.visitorIds) ? yesterdayRec.visitorIds.length : 0,
+      views: Number(yesterdayRec?.views) || 0,
+    },
+    allTime: {
+      uniqueVisitors: allUniqueSet.size,
+      totalViews: allViews,
+    },
+  };
+}
+
 function buildTelegramDailyReportText(db: StoreDatabase, targetDateIso: string, displayDate: string): string {
   const todayOrders = db.orders.filter((order) => {
     const dt = new Date(order.createdAt);
@@ -1225,6 +1324,22 @@ function buildTelegramDailyReportText(db: StoreDatabase, targetDateIso: string, 
   const cancelledSum = cancelledOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
   const activeSum = activeOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
   const totalValidSum = doneSum + activeSum;
+  const validOrdersCount = doneOrders.length + activeOrders.length;
+
+  const dayVisits = db.visitAnalytics?.[targetDateIso];
+  const uniqueVisitors = Array.isArray(dayVisits?.visitorIds) ? dayVisits.visitorIds.length : 0;
+  const totalViews = Number(dayVisits?.views) || 0;
+  const conversionStr =
+    uniqueVisitors > 0 ? `${((validOrdersCount / uniqueVisitors) * 100).toFixed(1)}%` : '0%';
+
+  const p = dayVisits?.platforms;
+  const platformParts: string[] = [];
+  if (p) {
+    if (p.web > 0) platformParts.push(`Сайт: ${p.web}`);
+    if (p.pwa > 0) platformParts.push(`Приложение: ${p.pwa}`);
+    if (p.telegram > 0) platformParts.push(`Telegram: ${p.telegram}`);
+    if (p.max > 0) platformParts.push(`MAX: ${p.max}`);
+  }
 
   return [
     `📊 <b>ПИКНИК · Итоги дня за ${escapeHtml(displayDate)} (20:00 МСК)</b>`,
@@ -1237,6 +1352,12 @@ function buildTelegramDailyReportText(db: StoreDatabase, targetDateIso: string, 
       : null,
     '',
     `💰 <b>Общая сумма заказов (без отмен): ${escapeHtml(formatMoney(totalValidSum))}</b>`,
+    '',
+    `👥 <b>Посещаемость сайта за день:</b>`,
+    `• Уникальных посетителей: <b>${uniqueVisitors}</b>`,
+    `• Всего просмотров: <b>${totalViews}</b>`,
+    `• Конверсия в заказ: <b>${escapeHtml(conversionStr)}</b>`,
+    platformParts.length > 0 ? `• Источники: ${escapeHtml(platformParts.join(' · '))}` : null,
   ]
     .filter((v) => v !== null)
     .join('\n');
@@ -1719,6 +1840,84 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // Visit analytics endpoints
+  app.post('/api/analytics/visit', (req, res) => {
+    const ua = String(req.headers['user-agent'] || '');
+    if (/bot|crawler|spider|slurp|yandexbot|googlebot|bingbot|headless|lighthouse|curl|wget|python-requests|uptime|monitoring|pingdom|facebookexternalhit/i.test(ua)) {
+      res.json({ ok: true, ignored: true });
+      return;
+    }
+
+    const body = req.body as { visitorId?: string; platform?: string };
+    const rawPlatform = String(body?.platform || 'web').toLowerCase();
+    const platform: 'web' | 'pwa' | 'telegram' | 'max' =
+      rawPlatform === 'telegram' || rawPlatform === 'max' || rawPlatform === 'pwa'
+        ? rawPlatform
+        : 'web';
+
+    const rawVisitor = typeof body?.visitorId === 'string' ? body.visitorId.trim() : '';
+    const clientIp =
+      String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
+        .split(',')[0]
+        .trim();
+    const visitorKey =
+      rawVisitor && /^[a-zA-Z0-9_-]{6,64}$/.test(rawVisitor)
+        ? rawVisitor
+        : crypto.createHash('sha256').update(`${clientIp}|${ua}`).digest('hex').slice(0, 16);
+
+    const db = loadStore();
+    const todayIso = getMoscowDateTimeParts().dateIso;
+    if (!db.visitAnalytics) {
+      db.visitAnalytics = {};
+    }
+
+    const current = db.visitAnalytics[todayIso] || {
+      dateIso: todayIso,
+      views: 0,
+      visitorIds: [],
+      platforms: { web: 0, pwa: 0, telegram: 0, max: 0 },
+    };
+
+    current.views = (Number(current.views) || 0) + 1;
+    if (!Array.isArray(current.visitorIds)) {
+      current.visitorIds = [];
+    }
+    if (!current.platforms) {
+      current.platforms = { web: 0, pwa: 0, telegram: 0, max: 0 };
+    }
+
+    if (!current.visitorIds.includes(visitorKey)) {
+      if (current.visitorIds.length < 50000) {
+        current.visitorIds.push(visitorKey);
+      }
+      current.platforms[platform] = (Number(current.platforms[platform]) || 0) + 1;
+    }
+
+    db.visitAnalytics[todayIso] = current;
+
+    // Keep last 365 days
+    const keys = Object.keys(db.visitAnalytics).sort();
+    if (keys.length > 365) {
+      for (const oldKey of keys.slice(0, keys.length - 365)) {
+        delete db.visitAnalytics[oldKey];
+      }
+    }
+
+    saveStore(db);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/analytics', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const from = typeof req.query.from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.from)
+      ? req.query.from
+      : undefined;
+    const to = typeof req.query.to === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.to)
+      ? req.query.to
+      : undefined;
+    res.json(computeVisitAnalyticsSummary(db, from, to));
+  });
+
   // Orders API: full list requires Admin auth; buyers use /api/orders/my with per-order viewToken
   app.post('/api/admin/telegram-daily-report', requireAdmin, async (_req, res) => {
     const result = await sendTelegramDailyReport({ markAsSent: false });
@@ -2042,6 +2241,22 @@ async function startServer() {
 
     try {
       if (lat !== null && lng !== null && Number.isFinite(lat) && Number.isFinite(lng)) {
+        const toRad = (deg: number) => (deg * Math.PI) / 180;
+        const dLat = toRad(lat - 67.1566);
+        const dLng = toRad(lng - 32.4113);
+        const a =
+          Math.sin(dLat / 2) ** 2 +
+          Math.cos(toRad(67.1566)) * Math.cos(toRad(lat)) * Math.sin(dLng / 2) ** 2;
+        const distanceKm = 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(a)));
+
+        if (distanceKm > 25) {
+          res.json({
+            outsideCity: true,
+            results: [],
+          });
+          return;
+        }
+
         const url = `https://geocode-maps.yandex.ru/1.x/?apikey=${apiKey}&format=json&geocode=${lng},${lat}&results=1&lang=ru_RU`;
         const r = await fetch(url);
         if (!r.ok) {

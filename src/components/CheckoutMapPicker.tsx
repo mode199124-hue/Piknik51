@@ -1,16 +1,23 @@
-import { useEffect, useRef, useState } from 'react';
-import { Bike, MapPin, Navigation, Store } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Bike, Bookmark, Check, Loader2, MapPin, Navigation, Store, X } from 'lucide-react';
 import {
   AddressSuggestion,
   KANDALAKSHA_CENTER,
   searchLocalKandalakshaStreets,
 } from '../data/kandalakshaStreets';
-import { STORE_INFO } from '../types/store';
+import {
+  STORE_INFO,
+  SavedAddress,
+  loadSavedAddresses,
+  removeSavedAddress,
+  upsertSavedAddress,
+} from '../types/store';
 
 interface CheckoutMapPickerProps {
   deliveryType: 'delivery' | 'pickup';
   address: string;
   apartment: string;
+  savedAddressesVersion?: number;
   onChangeDeliveryType: (mode: 'delivery' | 'pickup') => void;
   onChangeAddress: (address: string) => void;
   onChangeApartment: (apartment: string) => void;
@@ -28,6 +35,7 @@ export function CheckoutMapPicker({
   deliveryType,
   address,
   apartment,
+  savedAddressesVersion = 0,
   onChangeDeliveryType,
   onChangeAddress,
   onChangeApartment,
@@ -39,6 +47,10 @@ export function CheckoutMapPicker({
     return matched ? matched.id : 'sovetskaya';
   });
   const [geoNotice, setGeoNotice] = useState('');
+  const [locating, setLocating] = useState(false);
+  const [savedAddresses, setSavedAddresses] = useState<SavedAddress[]>(() => loadSavedAddresses());
+  const [isSavingAddressOpen, setIsSavingAddressOpen] = useState(false);
+  const [customAddressLabel, setCustomAddressLabel] = useState('');
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<any>(null);
@@ -46,10 +58,34 @@ export function CheckoutMapPicker({
   const debounceRef = useRef<number | null>(null);
   const deliveryTypeRef = useRef(deliveryType);
   const suggestionsBoxRef = useRef<HTMLDivElement | null>(null);
+  const lastPickedCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
 
   useEffect(() => {
     deliveryTypeRef.current = deliveryType;
   }, [deliveryType]);
+
+  useEffect(() => {
+    setSavedAddresses(loadSavedAddresses());
+  }, [savedAddressesVersion]);
+
+  const currentNormAddr = address.trim().toLowerCase().replace(/\s+/g, ' ');
+  const currentNormApt = apartment.trim().toLowerCase().replace(/\s+/g, ' ');
+  const isCurrentAddressSaved = useMemo(
+    () =>
+      savedAddresses.some(
+        (item) =>
+          item.address.trim().toLowerCase().replace(/\s+/g, ' ') === currentNormAddr &&
+          (item.apartment || '').trim().toLowerCase().replace(/\s+/g, ' ') === currentNormApt,
+      ),
+    [savedAddresses, currentNormAddr, currentNormApt],
+  );
+
+  useEffect(() => {
+    if (isCurrentAddressSaved || address.trim().length < 3) {
+      setIsSavingAddressOpen(false);
+      setCustomAddressLabel('');
+    }
+  }, [isCurrentAddressSaved, address]);
 
   // Close suggestions dropdown cleanly on outside tap/click or Escape
   useEffect(() => {
@@ -222,21 +258,35 @@ export function CheckoutMapPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deliveryType, selectedPickupId]);
 
-  const handleMapPick = async (lat: number, lng: number) => {
-    setGeoNotice('');
+  const handleMapPick = async (lat: number, lng: number, fromGeolocation = false): Promise<boolean> => {
+    if (!fromGeolocation) {
+      setGeoNotice('');
+    }
     setShowSuggestions(false);
     setSuggestions([]);
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
 
     try {
       const res = await fetch(`/api/geocode/kandalaksha?lat=${lat}&lng=${lng}`);
-      const data = (await res.json()) as { results?: AddressSuggestion[] };
+      const data = (await res.json()) as { outsideCity?: boolean; results?: AddressSuggestion[] };
+      if (data.outsideCity) {
+        setGeoNotice('По координатам вы за пределами г. Кандалакша — укажите адрес в городе вручную или на карте');
+        return false;
+      }
       if (data.results && data.results.length > 0) {
+        lastPickedCoordsRef.current = { lat, lng };
         onChangeAddress(data.results[0].label);
+        if (fromGeolocation) {
+          setGeoNotice('Адрес определён по вашей геолокации');
+        }
+        return true;
       }
     } catch {
-      // Keep coordinates
+      if (fromGeolocation) {
+        setGeoNotice('Не удалось определить адрес по координатам');
+      }
     }
+    return false;
   };
 
   const handleStreetChange = (val: string) => {
@@ -284,6 +334,7 @@ export function CheckoutMapPicker({
   const handlePickSuggestion = (item: AddressSuggestion) => {
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
     onChangeAddress(item.label);
+    lastPickedCoordsRef.current = { lat: item.lat, lng: item.lng };
     setShowSuggestions(false);
     setSuggestions([]);
     if (mapInstanceRef.current && placemarkRef.current) {
@@ -292,24 +343,100 @@ export function CheckoutMapPicker({
     }
   };
 
+  const handleSelectSavedAddress = async (saved: SavedAddress) => {
+    setShowSuggestions(false);
+    setSuggestions([]);
+    setGeoNotice('');
+    onChangeAddress(saved.address);
+    onChangeApartment(saved.apartment || '');
+
+    if (typeof saved.lat === 'number' && typeof saved.lng === 'number') {
+      lastPickedCoordsRef.current = { lat: saved.lat, lng: saved.lng };
+      if (mapInstanceRef.current && placemarkRef.current) {
+        placemarkRef.current.geometry.setCoordinates([saved.lat, saved.lng]);
+        mapInstanceRef.current.setCenter([saved.lat, saved.lng], 16, { duration: 300 });
+      }
+      return;
+    }
+
+    try {
+      const res = await fetch(
+        `/api/geocode/kandalaksha?q=${encodeURIComponent(saved.address)}`,
+      );
+      const data = (await res.json()) as { results?: AddressSuggestion[] };
+      const first = data.results?.[0];
+      if (first && mapInstanceRef.current && placemarkRef.current) {
+        lastPickedCoordsRef.current = { lat: first.lat, lng: first.lng };
+        placemarkRef.current.geometry.setCoordinates([first.lat, first.lng]);
+        mapInstanceRef.current.setCenter([first.lat, first.lng], 16, { duration: 300 });
+      }
+    } catch {
+      // Address text is still applied
+    }
+  };
+
+  const handleSaveCurrentAddress = (labelOverride?: string) => {
+    const trimmedAddr = address.trim();
+    if (trimmedAddr.length < 3) return;
+    const chosenLabel = (labelOverride ?? customAddressLabel).trim();
+    const updated = upsertSavedAddress({
+      address: trimmedAddr,
+      apartment: apartment.trim(),
+      label: chosenLabel || undefined,
+      lat: lastPickedCoordsRef.current?.lat,
+      lng: lastPickedCoordsRef.current?.lng,
+    });
+    setSavedAddresses(updated);
+    setIsSavingAddressOpen(false);
+    setCustomAddressLabel('');
+  };
+
+  const handleRemoveSavedAddress = (id: string) => {
+    setSavedAddresses(removeSavedAddress(id));
+  };
+
+  const applyGeolocationCoords = async (latitude: number, longitude: number) => {
+    const insideCity = await handleMapPick(latitude, longitude, true);
+    if (insideCity && mapInstanceRef.current && placemarkRef.current) {
+      placemarkRef.current.geometry.setCoordinates([latitude, longitude]);
+      mapInstanceRef.current.setCenter([latitude, longitude], 16, { duration: 300 });
+    }
+    setLocating(false);
+  };
+
   const handleLocateMe = () => {
+    if (locating) return;
     if (!navigator.geolocation) {
       setGeoNotice('Геолокация не поддерживается браузером');
       return;
     }
+
+    setLocating(true);
+    setGeoNotice('Определяем ваше местоположение...');
+
     navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const { latitude, longitude } = pos.coords;
-        if (mapInstanceRef.current && placemarkRef.current) {
-          placemarkRef.current.geometry.setCoordinates([latitude, longitude]);
-          mapInstanceRef.current.setCenter([latitude, longitude], 16, { duration: 300 });
+      (pos) => {
+        void applyGeolocationCoords(pos.coords.latitude, pos.coords.longitude);
+      },
+      (err) => {
+        if (err.code === err.PERMISSION_DENIED) {
+          setLocating(false);
+          setGeoNotice('Доступ к геолокации запрещён — разрешите доступ в браузере или выберите дом на карте');
+          return;
         }
-        await handleMapPick(latitude, longitude);
+        // Fallback try with lower accuracy / cached position
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            void applyGeolocationCoords(pos.coords.latitude, pos.coords.longitude);
+          },
+          () => {
+            setLocating(false);
+            setGeoNotice('Не удалось определить геолокацию — укажите адрес вручную или точкой на карте');
+          },
+          { enableHighAccuracy: false, timeout: 6000, maximumAge: 300000 },
+        );
       },
-      () => {
-        setGeoNotice('Не удалось определить геолокацию');
-      },
-      { timeout: 6000 },
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 },
     );
   };
 
@@ -351,10 +478,16 @@ export function CheckoutMapPicker({
           <button
             type="button"
             onClick={handleLocateMe}
+            disabled={locating}
             aria-label="Определить моё местоположение"
-            className="absolute bottom-3 right-3 z-[450] w-10 h-10 rounded-full bg-[#0C0D0D]/95 text-[#FACC15] border border-white/20 shadow-lg flex items-center justify-center hover:bg-[#171918] transition-colors cursor-pointer"
+            className="absolute bottom-3 right-3 z-[450] h-9 px-3.5 rounded-full bg-[#0C0D0D]/95 text-[#FACC15] border border-[#FACC15]/40 shadow-lg flex items-center gap-1.5 text-xs font-semibold hover:bg-[#171918] hover:border-[#FACC15] disabled:opacity-75 transition-colors cursor-pointer"
           >
-            <Navigation className="w-4 h-4" />
+            {locating ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <Navigation className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{locating ? 'Ищем...' : 'Моё местоположение'}</span>
           </button>
         )}
       </div>
@@ -374,6 +507,59 @@ export function CheckoutMapPicker({
 
         {deliveryType === 'delivery' ? (
           <div className="space-y-2.5 relative">
+            {savedAddresses.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-white/55">
+                  Сохранённые адреса
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {savedAddresses.map((saved) => {
+                    const isSelected =
+                      saved.address.trim().toLowerCase().replace(/\s+/g, ' ') === currentNormAddr &&
+                      (saved.apartment || '').trim().toLowerCase().replace(/\s+/g, ' ') ===
+                        currentNormApt;
+                    const shortStreet = saved.address
+                      .replace(/^г\.\s*Кандалакша,\s*/i, '')
+                      .trim();
+                    return (
+                      <div
+                        key={saved.id}
+                        className={`inline-flex items-center max-w-full rounded-lg border text-xs transition-colors ${
+                          isSelected
+                            ? 'border-[#FACC15] bg-[#FACC15]/15 text-white'
+                            : 'border-white/15 bg-[#171918] text-white/80 hover:border-white/30'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void handleSelectSavedAddress(saved)}
+                          className="flex items-center gap-1.5 pl-2.5 pr-1.5 py-1.5 text-left min-w-0 cursor-pointer"
+                        >
+                          {saved.label && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#FACC15]/20 text-[#FACC15] text-[10px] font-semibold shrink-0">
+                              {saved.label}
+                            </span>
+                          )}
+                          <span className="truncate max-w-[200px] sm:max-w-[240px]">
+                            {shortStreet}
+                            {saved.apartment ? `, ${saved.apartment}` : ''}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveSavedAddress(saved.id)}
+                          aria-label={`Удалить адрес ${shortStreet}`}
+                          className="p-1.5 text-white/40 hover:text-red-400 transition-colors cursor-pointer shrink-0"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="relative" ref={suggestionsBoxRef}>
               <input
                 type="text"
@@ -418,6 +604,68 @@ export function CheckoutMapPicker({
               aria-label="Подъезд, этаж, квартира"
               className="w-full h-11 px-3.5 rounded-xl bg-[#171918] border border-white/15 text-sm text-white placeholder:text-white/45 focus:outline-none focus:border-[#FACC15]"
             />
+
+            {address.trim().length >= 3 && !isCurrentAddressSaved && (
+              <div>
+                {!isSavingAddressOpen ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsSavingAddressOpen(true)}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#FACC15] hover:text-[#EAB308] transition-colors cursor-pointer"
+                  >
+                    <Bookmark className="w-3.5 h-3.5" />
+                    <span>Сохранить этот адрес</span>
+                  </button>
+                ) : (
+                  <div className="p-2.5 rounded-xl bg-[#171918] border border-white/15 space-y-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {['Дом', 'Работа', 'Дача'].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => handleSaveCurrentAddress(preset)}
+                          className="px-2.5 py-1 rounded-md bg-white/10 hover:bg-[#FACC15] hover:text-[#0C0D0D] text-xs font-medium text-white transition-colors cursor-pointer"
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setIsSavingAddressOpen(false)}
+                        className="ml-auto p-1 text-white/50 hover:text-white cursor-pointer"
+                        aria-label="Отменить сохранение адреса"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={customAddressLabel}
+                        onChange={(e) => setCustomAddressLabel(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSaveCurrentAddress();
+                          }
+                        }}
+                        placeholder="Название (например, Родители) или пусто"
+                        aria-label="Название сохранённого адреса"
+                        className="flex-1 h-9 px-3 rounded-lg bg-[#0C0D0D] border border-white/15 text-xs text-white placeholder:text-white/40 focus:outline-none focus:border-[#FACC15]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSaveCurrentAddress()}
+                        className="h-9 px-3 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-xs font-semibold hover:bg-[#EAB308] transition-colors inline-flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Сохранить</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

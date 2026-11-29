@@ -25,6 +25,7 @@ import {
   getNextDeliveryDays,
   getNextThreeDeliveryDays,
   getProductStep,
+  upsertSavedAddress,
 } from '../types/store';
 import { CONSENT_PAGE_CONTENT, CONSENT_PAGE_TITLE } from '../data/legalTexts';
 import { ResilientImage } from './ResilientImage';
@@ -159,6 +160,7 @@ export function CartDrawer({
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
+  const [savedAddressesVersion, setSavedAddressesVersion] = useState(0);
 
   const handleClose = () => {
     if (step === 'confirmed') {
@@ -304,6 +306,13 @@ export function CartDrawer({
       }
 
       const createdOrder = (await res.json()) as Order;
+      if (deliveryType === 'delivery') {
+        upsertSavedAddress({
+          address: normalizedAddress,
+          apartment: apartment.trim(),
+        });
+        setSavedAddressesVersion((v) => v + 1);
+      }
       setConfirmedOrder(createdOrder);
       onOrderCreated(createdOrder);
       onClearCart();
@@ -700,6 +709,7 @@ export function CartDrawer({
                   deliveryType={deliveryType}
                   address={address}
                   apartment={apartment}
+                  savedAddressesVersion={savedAddressesVersion}
                   onChangeDeliveryType={setDeliveryType}
                   onChangeAddress={(val) => {
                     setAddress(val);
