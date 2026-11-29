@@ -1169,7 +1169,7 @@
       "price": 1780,
       "unit": "кг",
       "minOrder": 0.5,
-      "description": "Семга размерами от 2-х до 6-ти килограмм. Для Вас в охлажденном и замороженном виде.",
+      "description": "Целая сёмга по размерному ряду: 2/3, 3/4, 4/5 и 5/6 кг. Точный вес рыбины и итоговая сумма уточняются при сборке.",
       "image": "/assets/piknik/item_286458.webp",
       "tag": "Хит продаж",
       "isHit": true,
@@ -1178,18 +1178,23 @@
       "popularScore": 825,
       "variants": [
         {
-          "id": "2-3kg",
-          "label": "2–3 кг",
+          "id": "2-3",
+          "label": "2/3 кг",
           "price": 1780
         },
         {
-          "id": "3-6kg",
-          "label": "3–6 кг",
+          "id": "3-4",
+          "label": "3/4 кг",
           "price": 1920
         },
         {
-          "id": "half",
-          "label": "Половинка",
+          "id": "4-5",
+          "label": "4/5 кг",
+          "price": 1920
+        },
+        {
+          "id": "5-6",
+          "label": "5/6 кг",
           "price": 1920
         }
       ]
@@ -3128,5 +3133,8 @@
   },
   "phoneToTelegramChat": {},
   "phoneToMaxChat": {},
-  "telegramUpdateOffset": 186712898
+  "visitAnalytics": {},
+  "activityEvents": [],
+  "telegramUpdateOffset": 186712898,
+  "lastDailyReportDate": "2026-11-29"
 }

@@ -22,6 +22,7 @@ import {
   Send,
   Users,
   TrendingUp,
+  Activity,
 } from 'lucide-react';
 import {
   Category,
@@ -36,6 +37,7 @@ import {
   normalizeSearchText,
 } from '../types/store';
 import { ResilientImage } from './ResilientImage';
+import { DetailedAnalyticsModal } from './DetailedAnalyticsModal';
 
 interface AdminPanelModalProps {
   isOpen: boolean;
@@ -176,6 +178,7 @@ export function AdminPanelModal({
   const [statsFrom, setStatsFrom] = useState<string>('');
   const [statsTo, setStatsTo] = useState<string>('');
   const [visitAnalytics, setVisitAnalytics] = useState<VisitAnalyticsSummary | null>(null);
+  const [isDetailedStatsOpen, setIsDetailedStatsOpen] = useState(false);
   const statsRangeRef = useRef({ from: statsFrom, to: statsTo });
   statsRangeRef.current = { from: statsFrom, to: statsTo };
 
@@ -200,6 +203,18 @@ export function AdminPanelModal({
     },
     [],
   );
+
+  const handleRefreshDetailedAnalytics = useCallback(async () => {
+    setRefreshingOrders(true);
+    try {
+      await Promise.all([
+        onRefreshOrders(adminTokenRef.current),
+        fetchAdminAnalytics(statsRangeRef.current.from, statsRangeRef.current.to),
+      ]);
+    } finally {
+      setRefreshingOrders(false);
+    }
+  }, [onRefreshOrders, fetchAdminAnalytics]);
 
   // Store settings draft (announcement banner)
   const [settingsDraft, setSettingsDraft] = useState<StoreSettings>(settings);
@@ -334,14 +349,15 @@ export function AdminPanelModal({
     if (!isOpen) return;
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (editingProduct) setEditingProduct(null);
+        if (isDetailedStatsOpen) setIsDetailedStatsOpen(false);
+        else if (editingProduct) setEditingProduct(null);
         else if (editingCategory) setEditingCategory(null);
         else onClose();
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [isOpen, editingProduct, editingCategory, onClose]);
+  }, [isOpen, isDetailedStatsOpen, editingProduct, editingCategory, onClose]);
 
   const filteredProducts = useMemo(() => {
     const q = normalizeSearchText(search);
@@ -1966,12 +1982,33 @@ export function AdminPanelModal({
                       if (platforms.max > 0) sourceParts.push(`MAX: ${platforms.max}`);
                     }
                     const dailyList = visitAnalytics?.period.daily ?? [];
+                    const onlineNowCount = visitAnalytics?.behavior?.activeVisitorsNow.length ?? 0;
+                    const cartAddsCount = visitAnalytics?.behavior?.funnel.addToCartEvents ?? 0;
 
                     return (
                       <div className="space-y-3">
-                        <h3 className="text-sm font-semibold text-white">
-                          Посещаемость сайта (МСК)
-                        </h3>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <h3 className="text-sm font-semibold text-white">
+                              Посещаемость сайта (МСК)
+                            </h3>
+                            {onlineNowCount > 0 && (
+                              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-medium text-emerald-300 tabular-nums">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                Онлайн сейчас: {onlineNowCount}
+                              </span>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => setIsDetailedStatsOpen(true)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-xs font-semibold hover:bg-[#EAB308] transition-colors cursor-pointer shadow"
+                          >
+                            <Activity className="w-3.5 h-3.5" />
+                            <span>Подробная статистика{cartAddsCount > 0 ? ` (в корзину: ${cartAddsCount})` : ''}</span>
+                          </button>
+                        </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                           <div className="rounded-xl border border-white/10 bg-[#171918] p-4">
@@ -2739,6 +2776,29 @@ export function AdminPanelModal({
             </div>
           </form>
         </div>
+      )}
+
+      {authenticated && (
+        <DetailedAnalyticsModal
+          isOpen={isDetailedStatsOpen}
+          onClose={() => setIsDetailedStatsOpen(false)}
+          visitAnalytics={visitAnalytics}
+          statsPreset={statsPreset}
+          statsFrom={statsFrom}
+          statsTo={statsTo}
+          validOrderCount={orderStats.validCount}
+          refreshing={refreshingOrders}
+          onSelectPreset={applyStatsPreset}
+          onChangeFrom={(val) => {
+            setStatsPreset('custom');
+            setStatsFrom(val);
+          }}
+          onChangeTo={(val) => {
+            setStatsPreset('custom');
+            setStatsTo(val);
+          }}
+          onRefresh={handleRefreshDetailedAnalytics}
+        />
       )}
     </div>
   );

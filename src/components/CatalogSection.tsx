@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Search, Plus, Minus, X, ArrowUpDown } from 'lucide-react';
 import {
   Category,
@@ -8,6 +8,7 @@ import {
   getMinOrder,
   getProductDisplayPrice,
   getProductStep,
+  isWholeFishSizeProduct,
   normalizeSearchText,
 } from '../types/store';
 import { ResilientImage } from './ResilientImage';
@@ -22,6 +23,7 @@ interface CatalogSectionProps {
   onQuickAdd: (product: Product) => void;
   onUpdateQuantity: (cartKey: string, delta: number) => void;
   getProductQuantity: (productId: string) => number;
+  onSearchTrack?: (query: string) => void;
 }
 
 type SortOrder = 'random' | 'popular' | 'price-asc' | 'price-desc';
@@ -49,12 +51,25 @@ export function CatalogSection({
   onQuickAdd,
   onUpdateQuantity,
   getProductQuantity,
+  onSearchTrack,
 }: CatalogSectionProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeSubcategory, setActiveSubcategory] = useState<string>('all');
   const [sortOrder, setSortOrder] = useState<SortOrder>('random');
   const [visitSeed] = useState<number>(() => Math.floor(Math.random() * 0xffffffff));
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const lastTrackedQueryRef = useRef('');
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (trimmed.length < 2 || !onSearchTrack) return;
+    if (trimmed.toLowerCase() === lastTrackedQueryRef.current) return;
+    const timer = window.setTimeout(() => {
+      lastTrackedQueryRef.current = trimmed.toLowerCase();
+      onSearchTrack(trimmed);
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, onSearchTrack]);
 
   // Only display active storefront items (inactive/zero-price items remain editable in Admin)
   const storefrontProducts = useMemo(
@@ -388,7 +403,7 @@ export function CatalogSection({
                             <Plus className="w-4 h-4 shrink-0" strokeWidth={2.2} />
                             <span>
                               {qtyInCart > 0
-                                ? `В корзине ${formatQuantity(qtyInCart, product.unit)}`
+                                ? `В корзине ${isWholeFishSizeProduct(product) ? '~' : ''}${formatQuantity(qtyInCart, product.unit)}`
                                 : 'В корзину'}
                             </span>
                           </button>

@@ -8,6 +8,9 @@ import {
   getInitialOrderWeight,
   getMinOrder,
   getProductStep,
+  getWholeFishAvgWeight,
+  isWholeFishSizeProduct,
+  pluralizeRu,
 } from '../types/store';
 import { ResilientImage } from './ResilientImage';
 
@@ -25,11 +28,13 @@ export function WeightPickerModal({
   onConfirmAdd,
 }: WeightPickerModalProps) {
   const [quantity, setQuantity] = useState(0.5);
+  const [fishCount, setFishCount] = useState(1);
   const [selectedVariantId, setSelectedVariantId] = useState<string | null>(null);
 
   useEffect(() => {
     if (product) {
       setQuantity(getInitialOrderWeight(product));
+      setFishCount(1);
       setSelectedVariantId(
         product.variants && product.variants.length > 0 ? product.variants[0].id : null,
       );
@@ -47,23 +52,36 @@ export function WeightPickerModal({
 
   if (!product) return null;
 
-  const isWeighted = product.unit === 'кг';
+  const isWholeFish = isWholeFishSizeProduct(product);
+  const isWeighted = product.unit === 'кг' && !isWholeFish;
   const step = getProductStep(product);
   const minQty = getMinOrder(product);
   const variants = product.variants && product.variants.length > 0 ? product.variants : [];
   const activeVariant = variants.find((v) => v.id === selectedVariantId) || variants[0];
   const unitPrice = activeVariant ? activeVariant.price : product.price;
+  const avgFishWeight = isWholeFish ? getWholeFishAvgWeight(activeVariant) : 1;
+  const effectiveQty = isWholeFish
+    ? Math.round(fishCount * avgFishWeight * 10) / 10
+    : quantity;
 
   const handleDecrease = () => {
+    if (isWholeFish) {
+      setFishCount((c) => Math.max(1, c - 1));
+      return;
+    }
     setQuantity((q) => Math.max(minQty, Math.round((q - step) * 10) / 10));
   };
 
   const handleIncrease = () => {
+    if (isWholeFish) {
+      setFishCount((c) => c + 1);
+      return;
+    }
     setQuantity((q) => Math.round((q + step) * 10) / 10);
   };
 
   const handleConfirm = () => {
-    onConfirmAdd(product, quantity, activeVariant);
+    onConfirmAdd(product, effectiveQty, activeVariant);
     onClose();
   };
 
@@ -81,12 +99,16 @@ export function WeightPickerModal({
       >
         <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3">
           <h2 id="weight-picker-title" className="font-display text-lg font-semibold text-white">
-            {isWeighted ? 'Выберите вес товара' : 'Выберите количество'}
+            {isWholeFish
+              ? 'Выберите размер рыбины'
+              : isWeighted
+                ? 'Выберите вес товара'
+                : 'Выберите количество'}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Закрыть окно выбора веса"
+            aria-label="Закрыть окно выбора"
             className="w-9 h-9 -mr-1 flex items-center justify-center rounded-lg text-white/70 hover:bg-white/10 hover:text-white cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -119,11 +141,14 @@ export function WeightPickerModal({
           {variants.length > 0 && (
             <div>
               <div className="text-xs font-medium text-white/70 mb-2">
-                Размер / вариант цены:
+                {isWholeFish ? 'Размер рыбины:' : 'Размер / вариант цены:'}
               </div>
               <div className="grid grid-cols-2 gap-2">
                 {variants.map((v) => {
                   const isActive = activeVariant?.id === v.id;
+                  const fishEst = isWholeFish
+                    ? Math.round(v.price * getWholeFishAvgWeight(v))
+                    : null;
                   return (
                     <button
                       key={v.id}
@@ -143,6 +168,15 @@ export function WeightPickerModal({
                       >
                         {formatPrice(v.price)} / {product.unit}
                       </div>
+                      {fishEst !== null && (
+                        <div
+                          className={`text-[11px] tabular-nums mt-0.5 ${
+                            isActive ? 'text-[#0C0D0D]/70' : 'text-white/50'
+                          }`}
+                        >
+                          ~{formatPrice(fishEst)} за рыбину
+                        </div>
+                      )}
                     </button>
                   );
                 })}
@@ -151,11 +185,19 @@ export function WeightPickerModal({
           )}
 
           <div className="bg-[#0C0D0D] border border-white/10 rounded-xl p-4 space-y-4">
-            <div className="flex items-center justify-end text-xs text-white/65">
+            <div className="flex items-center justify-between text-xs text-white/65">
+              {isWholeFish ? (
+                <span className="text-[11px] text-white/55">
+                  Ориентировочно (~{formatQuantity(effectiveQty, 'кг')})
+                </span>
+              ) : (
+                <span />
+              )}
               <span className="tabular-nums">
                 Итого:{' '}
                 <strong className="text-[#FACC15] text-sm">
-                  {formatPrice(Math.round(unitPrice * quantity))}
+                  {isWholeFish ? '~' : ''}
+                  {formatPrice(Math.round(unitPrice * effectiveQty))}
                 </strong>
               </span>
             </div>
@@ -164,7 +206,7 @@ export function WeightPickerModal({
               <button
                 type="button"
                 onClick={handleDecrease}
-                disabled={quantity <= minQty}
+                disabled={isWholeFish ? fishCount <= 1 : quantity <= minQty}
                 aria-label="Уменьшить"
                 className="w-12 h-12 rounded-xl border border-white/15 bg-[#171918] flex items-center justify-center text-white hover:border-[#FACC15] hover:text-[#FACC15] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
               >
@@ -173,10 +215,16 @@ export function WeightPickerModal({
 
               <div className="flex-1 text-center">
                 <div className="text-2xl font-bold text-white tabular-nums">
-                  {formatQuantity(quantity, product.unit)}
+                  {isWholeFish
+                    ? `${fishCount} ${pluralizeRu(fishCount, 'рыбина', 'рыбины', 'рыбин')}`
+                    : formatQuantity(quantity, product.unit)}
                 </div>
                 <div className="text-[11px] text-white/50 mt-0.5">
-                  {isWeighted ? 'Можно уменьшить до 0,1 кг или увеличить' : 'Можно изменить количество'}
+                  {isWholeFish
+                    ? 'Точный вес и сумма уточняются при взвешивании'
+                    : isWeighted
+                      ? 'Можно уменьшить до 0,1 кг или увеличить'
+                      : 'Можно изменить количество'}
                 </div>
               </div>
 
@@ -220,8 +268,9 @@ export function WeightPickerModal({
           >
             <ShoppingBag className="w-4 h-4" strokeWidth={2} />
             <span>
-              Добавить {formatQuantity(quantity, product.unit)} ·{' '}
-              {formatPrice(Math.round(unitPrice * quantity))}
+              {isWholeFish
+                ? `Добавить ${fishCount} ${pluralizeRu(fishCount, 'рыбину', 'рыбины', 'рыбин')} (~${formatPrice(Math.round(unitPrice * effectiveQty))})`
+                : `Добавить ${formatQuantity(quantity, product.unit)} · ${formatPrice(Math.round(unitPrice * quantity))}`}
             </span>
           </button>
         </div>

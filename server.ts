@@ -296,6 +296,35 @@ export interface DailyVisitRecord {
   };
 }
 
+export type ActivityEventType =
+  | 'visit'
+  | 'category_select'
+  | 'search'
+  | 'product_view'
+  | 'add_to_cart'
+  | 'remove_from_cart'
+  | 'open_cart'
+  | 'start_checkout'
+  | 'order_submit';
+
+export interface ActivityEventRecord {
+  id: string;
+  ts: number;
+  dateIso: string;
+  hourMsk: number;
+  visitorId: string;
+  platform: 'web' | 'pwa' | 'telegram' | 'max';
+  type: ActivityEventType;
+  productId?: string;
+  productName?: string;
+  categoryId?: string;
+  categoryName?: string;
+  quantity?: number;
+  unit?: string;
+  amount?: number;
+  query?: string;
+}
+
 interface StoreDatabase {
   categories: CategoryRecord[];
   products: ProductRecord[];
@@ -306,6 +335,7 @@ interface StoreDatabase {
   phoneToTelegramChat?: Record<string, string>;
   phoneToMaxChat?: Record<string, string>;
   visitAnalytics?: Record<string, DailyVisitRecord>;
+  activityEvents?: ActivityEventRecord[];
 }
 
 function normalizeSettings(raw?: Partial<StoreSettingsRecord>): StoreSettingsRecord {
@@ -343,6 +373,7 @@ function loadStore(): StoreDatabase {
           phoneToTelegramChat: parsed.phoneToTelegramChat || {},
           phoneToMaxChat: parsed.phoneToMaxChat || {},
           visitAnalytics: parsed.visitAnalytics && typeof parsed.visitAnalytics === 'object' ? parsed.visitAnalytics : {},
+          activityEvents: Array.isArray(parsed.activityEvents) ? parsed.activityEvents : [],
           ...(typeof parsed.telegramUpdateOffset === 'number'
             ? { telegramUpdateOffset: parsed.telegramUpdateOffset }
             : {}),
@@ -1283,6 +1314,217 @@ function computeVisitAnalyticsSummary(
   const todayRec = analytics[todayIso];
   const yesterdayRec = analytics[yesterdayIso];
 
+  // Behavior analytics from activityEvents & orders
+  const allEvents = Array.isArray(db.activityEvents) ? db.activityEvents : [];
+  const periodEvents = allEvents.filter((ev) => {
+    if (!ev || typeof ev.dateIso !== 'string') return false;
+    if (fromDate && ev.dateIso < fromDate) return false;
+    if (toDate && ev.dateIso > toDate) return false;
+    return true;
+  });
+
+  const nowTs = Date.now();
+  const activeCutoff = nowTs - 5 * 60 * 1000;
+  const activeVisitorMap = new Map<
+    string,
+    {
+      visitorId: string;
+      platform: 'web' | 'pwa' | 'telegram' | 'max';
+      lastTs: number;
+      lastActionType: ActivityEventType;
+      lastDetail?: string;
+      eventsCount: number;
+    }
+  >();
+
+  const formatEventDetail = (ev: ActivityEventRecord): string | undefined => {
+    if (ev.productName) {
+      return ev.quantity ? `${ev.productName} × ${ev.quantity}${ev.unit ? ` ${ev.unit}` : ''}` : ev.productName;
+    }
+    if (ev.query) return `«${ev.query}»`;
+    if (ev.categoryName) return ev.categoryName;
+    if (typeof ev.amount === 'number' && ev.amount > 0) return `${Math.round(ev.amount)} ₽`;
+    return undefined;
+  };
+
+  for (const ev of allEvents) {
+    if (!ev || typeof ev.ts !== 'number' || ev.ts < activeCutoff) continue;
+    const prev = activeVisitorMap.get(ev.visitorId);
+    if (!prev) {
+      activeVisitorMap.set(ev.visitorId, {
+        visitorId: ev.visitorId,
+        platform: ev.platform || 'web',
+        lastTs: ev.ts,
+        lastActionType: ev.type,
+        lastDetail: formatEventDetail(ev),
+        eventsCount: 1,
+      });
+    } else {
+      prev.eventsCount += 1;
+      if (ev.ts >= prev.lastTs) {
+        prev.lastTs = ev.ts;
+        prev.platform = ev.platform || prev.platform;
+        prev.lastActionType = ev.type;
+        prev.lastDetail = formatEventDetail(ev);
+      }
+    }
+  }
+
+  const productViewVisitors = new Set<string>();
+  const addToCartVisitors = new Set<string>();
+  const openCartVisitors = new Set<string>();
+  const checkoutVisitors = new Set<string>();
+  let productViewEvents = 0;
+  let addToCartEvents = 0;
+  let openCartEvents = 0;
+  let checkoutEvents = 0;
+
+  const productStatsMap = new Map<
+    string,
+    {
+      productId: string;
+      productName: string;
+      views: number;
+      adds: number;
+      removes: number;
+      totalQty: number;
+      unit?: string;
+      totalAmount: number;
+    }
+  >();
+  const categoryStatsMap = new Map<string, { categoryId: string; categoryName: string; clicks: number }>();
+  const searchStatsMap = new Map<string, { query: string; count: number; lastTs: number }>();
+  const hourlyActivity = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    visits: 0,
+    adds: 0,
+    orders: 0,
+  }));
+
+  for (const ev of periodEvents) {
+    const h = Number.isInteger(ev.hourMsk) && ev.hourMsk >= 0 && ev.hourMsk < 24 ? ev.hourMsk : 0;
+    if (ev.type === 'visit') {
+      hourlyActivity[h].visits += 1;
+    } else if (ev.type === 'product_view') {
+      productViewEvents += 1;
+      productViewVisitors.add(ev.visitorId);
+      if (ev.productId || ev.productName) {
+        const key = ev.productId || ev.productName || 'unknown';
+        const cur = productStatsMap.get(key) || {
+          productId: key,
+          productName: ev.productName || key,
+          views: 0,
+          adds: 0,
+          removes: 0,
+          totalQty: 0,
+          unit: ev.unit,
+          totalAmount: 0,
+        };
+        cur.views += 1;
+        if (ev.productName) cur.productName = ev.productName;
+        productStatsMap.set(key, cur);
+      }
+    } else if (ev.type === 'add_to_cart') {
+      addToCartEvents += 1;
+      addToCartVisitors.add(ev.visitorId);
+      hourlyActivity[h].adds += 1;
+      if (ev.productId || ev.productName) {
+        const key = ev.productId || ev.productName || 'unknown';
+        const cur = productStatsMap.get(key) || {
+          productId: key,
+          productName: ev.productName || key,
+          views: 0,
+          adds: 0,
+          removes: 0,
+          totalQty: 0,
+          unit: ev.unit,
+          totalAmount: 0,
+        };
+        cur.adds += 1;
+        cur.totalQty = Math.round((cur.totalQty + (Number(ev.quantity) || 0)) * 10) / 10;
+        cur.totalAmount += Math.round(Number(ev.amount) || 0);
+        if (ev.unit && !cur.unit) cur.unit = ev.unit;
+        if (ev.productName) cur.productName = ev.productName;
+        productStatsMap.set(key, cur);
+      }
+    } else if (ev.type === 'remove_from_cart') {
+      if (ev.productId || ev.productName) {
+        const key = ev.productId || ev.productName || 'unknown';
+        const cur = productStatsMap.get(key) || {
+          productId: key,
+          productName: ev.productName || key,
+          views: 0,
+          adds: 0,
+          removes: 0,
+          totalQty: 0,
+          unit: ev.unit,
+          totalAmount: 0,
+        };
+        cur.removes += 1;
+        if (ev.productName) cur.productName = ev.productName;
+        productStatsMap.set(key, cur);
+      }
+    } else if (ev.type === 'open_cart') {
+      openCartEvents += 1;
+      openCartVisitors.add(ev.visitorId);
+    } else if (ev.type === 'start_checkout') {
+      checkoutEvents += 1;
+      checkoutVisitors.add(ev.visitorId);
+    } else if (ev.type === 'category_select' && (ev.categoryId || ev.categoryName)) {
+      const key = ev.categoryId || ev.categoryName || 'all';
+      const cur = categoryStatsMap.get(key) || {
+        categoryId: key,
+        categoryName: ev.categoryName || key,
+        clicks: 0,
+      };
+      cur.clicks += 1;
+      if (ev.categoryName) cur.categoryName = ev.categoryName;
+      categoryStatsMap.set(key, cur);
+    } else if (ev.type === 'search' && ev.query) {
+      const normQ = ev.query.trim().toLowerCase();
+      if (normQ.length >= 2) {
+        const cur = searchStatsMap.get(normQ) || { query: ev.query.trim(), count: 0, lastTs: ev.ts };
+        cur.count += 1;
+        if (ev.ts > cur.lastTs) cur.lastTs = ev.ts;
+        searchStatsMap.set(normQ, cur);
+      }
+    }
+  }
+
+  let periodOrderCount = 0;
+  for (const order of db.orders) {
+    if (order.status === 'Отменён') continue;
+    const dt = new Date(order.createdAt);
+    if (Number.isNaN(dt.getTime())) continue;
+    const msk = getMoscowDateTimeParts(dt);
+    if (fromDate && msk.dateIso < fromDate) continue;
+    if (toDate && msk.dateIso > toDate) continue;
+    periodOrderCount += 1;
+    if (msk.hour >= 0 && msk.hour < 24) {
+      hourlyActivity[msk.hour].orders += 1;
+    }
+  }
+
+  const allProductStats = Array.from(productStatsMap.values());
+  const topAddedProducts = [...allProductStats]
+    .filter((p) => p.adds > 0 || p.removes > 0)
+    .sort((a, b) => b.adds - a.adds || b.totalAmount - a.totalAmount)
+    .slice(0, 15);
+  const topViewedProducts = [...allProductStats]
+    .filter((p) => p.views > 0)
+    .sort((a, b) => b.views - a.views || b.adds - a.adds)
+    .slice(0, 15);
+  const topCategories = Array.from(categoryStatsMap.values())
+    .sort((a, b) => b.clicks - a.clicks)
+    .slice(0, 12);
+  const topSearches = Array.from(searchStatsMap.values())
+    .sort((a, b) => b.count - a.count || b.lastTs - a.lastTs)
+    .slice(0, 15);
+
+  const recentEvents = [...periodEvents]
+    .sort((a, b) => b.ts - a.ts)
+    .slice(0, 100);
+
   return {
     period: {
       uniqueVisitors: periodUniqueSet.size,
@@ -1303,6 +1545,27 @@ function computeVisitAnalyticsSummary(
     allTime: {
       uniqueVisitors: allUniqueSet.size,
       totalViews: allViews,
+    },
+    behavior: {
+      activeVisitorsNow: Array.from(activeVisitorMap.values()).sort((a, b) => b.lastTs - a.lastTs),
+      funnel: {
+        visits: periodUniqueSet.size,
+        productViewVisitors: productViewVisitors.size,
+        productViewEvents,
+        addToCartVisitors: addToCartVisitors.size,
+        addToCartEvents,
+        openCartVisitors: openCartVisitors.size,
+        openCartEvents,
+        checkoutVisitors: checkoutVisitors.size,
+        checkoutEvents,
+        orderCount: periodOrderCount,
+      },
+      topAddedProducts,
+      topViewedProducts,
+      topCategories,
+      topSearches,
+      hourlyActivity,
+      recentEvents,
     },
   };
 }
@@ -1840,10 +2103,53 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  function appendActivityEvent(
+    db: StoreDatabase,
+    event: Omit<ActivityEventRecord, 'id' | 'ts' | 'dateIso' | 'hourMsk'>,
+  ): void {
+    const now = Date.now();
+    const msk = getMoscowDateTimeParts(new Date(now));
+    if (!Array.isArray(db.activityEvents)) {
+      db.activityEvents = [];
+    }
+    db.activityEvents.push({
+      ...event,
+      id: `ev_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      ts: now,
+      dateIso: msk.dateIso,
+      hourMsk: msk.hour,
+    });
+
+    const cutoffTs = now - 45 * 24 * 60 * 60 * 1000;
+    db.activityEvents = db.activityEvents.filter((item) => item && item.ts >= cutoffTs);
+    if (db.activityEvents.length > 2500) {
+      db.activityEvents = db.activityEvents.slice(db.activityEvents.length - 2500);
+    }
+  }
+
+  function resolveAnalyticsVisitorKey(req: Request, rawVisitorId?: unknown): string {
+    const rawVisitor = typeof rawVisitorId === 'string' ? rawVisitorId.trim() : '';
+    if (rawVisitor && /^[a-zA-Z0-9_-]{6,64}$/.test(rawVisitor)) {
+      return rawVisitor;
+    }
+    const ua = String(req.headers['user-agent'] || '');
+    const clientIp =
+      String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
+        .split(',')[0]
+        .trim();
+    return crypto.createHash('sha256').update(`${clientIp}|${ua}`).digest('hex').slice(0, 16);
+  }
+
+  function isAnalyticsBotRequest(req: Request): boolean {
+    const ua = String(req.headers['user-agent'] || '');
+    return /bot|crawler|spider|slurp|yandexbot|googlebot|bingbot|headless|lighthouse|curl|wget|python-requests|uptime|monitoring|pingdom|facebookexternalhit/i.test(
+      ua,
+    );
+  }
+
   // Visit analytics endpoints
   app.post('/api/analytics/visit', (req, res) => {
-    const ua = String(req.headers['user-agent'] || '');
-    if (/bot|crawler|spider|slurp|yandexbot|googlebot|bingbot|headless|lighthouse|curl|wget|python-requests|uptime|monitoring|pingdom|facebookexternalhit/i.test(ua)) {
+    if (isAnalyticsBotRequest(req)) {
       res.json({ ok: true, ignored: true });
       return;
     }
@@ -1855,15 +2161,7 @@ async function startServer() {
         ? rawPlatform
         : 'web';
 
-    const rawVisitor = typeof body?.visitorId === 'string' ? body.visitorId.trim() : '';
-    const clientIp =
-      String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
-        .split(',')[0]
-        .trim();
-    const visitorKey =
-      rawVisitor && /^[a-zA-Z0-9_-]{6,64}$/.test(rawVisitor)
-        ? rawVisitor
-        : crypto.createHash('sha256').update(`${clientIp}|${ua}`).digest('hex').slice(0, 16);
+    const visitorKey = resolveAnalyticsVisitorKey(req, body?.visitorId);
 
     const db = loadStore();
     const todayIso = getMoscowDateTimeParts().dateIso;
@@ -1895,6 +2193,19 @@ async function startServer() {
 
     db.visitAnalytics[todayIso] = current;
 
+    // Record visit in activity timeline (deduplicate reloads within 10 minutes for same visitor)
+    const tenMinutesAgo = Date.now() - 10 * 60 * 1000;
+    const recentVisitExists = (db.activityEvents || []).some(
+      (ev) => ev.type === 'visit' && ev.visitorId === visitorKey && ev.ts >= tenMinutesAgo,
+    );
+    if (!recentVisitExists) {
+      appendActivityEvent(db, {
+        visitorId: visitorKey,
+        platform,
+        type: 'visit',
+      });
+    }
+
     // Keep last 365 days
     const keys = Object.keys(db.visitAnalytics).sort();
     if (keys.length > 365) {
@@ -1902,6 +2213,78 @@ async function startServer() {
         delete db.visitAnalytics[oldKey];
       }
     }
+
+    saveStore(db);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/analytics/event', (req, res) => {
+    if (isAnalyticsBotRequest(req)) {
+      res.json({ ok: true, ignored: true });
+      return;
+    }
+
+    const body = req.body as {
+      visitorId?: string;
+      platform?: string;
+      type?: string;
+      productId?: string;
+      productName?: string;
+      categoryId?: string;
+      categoryName?: string;
+      quantity?: number;
+      unit?: string;
+      amount?: number;
+      query?: string;
+    };
+
+    const allowedTypes = new Set<ActivityEventType>([
+      'category_select',
+      'search',
+      'product_view',
+      'add_to_cart',
+      'remove_from_cart',
+      'open_cart',
+      'start_checkout',
+      'order_submit',
+    ]);
+    const evType = String(body?.type || '') as ActivityEventType;
+    if (!allowedTypes.has(evType)) {
+      res.status(400).json({ error: 'Invalid event type' });
+      return;
+    }
+
+    const rawPlatform = String(body?.platform || 'web').toLowerCase();
+    const platform: 'web' | 'pwa' | 'telegram' | 'max' =
+      rawPlatform === 'telegram' || rawPlatform === 'max' || rawPlatform === 'pwa'
+        ? rawPlatform
+        : 'web';
+
+    const trimOpt = (v: unknown, maxLen = 120): string | undefined => {
+      if (typeof v !== 'string') return undefined;
+      const t = v.trim().slice(0, maxLen);
+      return t || undefined;
+    };
+
+    const visitorKey = resolveAnalyticsVisitorKey(req, body?.visitorId);
+    const db = loadStore();
+    appendActivityEvent(db, {
+      visitorId: visitorKey,
+      platform,
+      type: evType,
+      productId: trimOpt(body?.productId, 64),
+      productName: trimOpt(body?.productName, 120),
+      categoryId: trimOpt(body?.categoryId, 64),
+      categoryName: trimOpt(body?.categoryName, 80),
+      unit: trimOpt(body?.unit, 16),
+      query: trimOpt(body?.query, 100),
+      ...(typeof body?.quantity === 'number' && Number.isFinite(body.quantity) && body.quantity > 0
+        ? { quantity: Math.round(body.quantity * 10) / 10 }
+        : {}),
+      ...(typeof body?.amount === 'number' && Number.isFinite(body.amount) && body.amount >= 0
+        ? { amount: Math.round(body.amount) }
+        : {}),
+    });
 
     saveStore(db);
     res.json({ ok: true });

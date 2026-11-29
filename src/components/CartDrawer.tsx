@@ -25,6 +25,9 @@ import {
   getNextDeliveryDays,
   getNextThreeDeliveryDays,
   getProductStep,
+  getWholeFishAvgWeight,
+  isWholeFishSizeProduct,
+  pluralizeRu,
   upsertSavedAddress,
 } from '../types/store';
 import { CONSENT_PAGE_CONTENT, CONSENT_PAGE_TITLE } from '../data/legalTexts';
@@ -49,6 +52,7 @@ interface CartDrawerProps {
   onRepeatOrder?: (order: Order) => void;
   onFinishTracking?: (orderId: string) => void;
   onRefreshOrders?: () => void;
+  onStartCheckout?: (subtotal: number, itemCount: number) => void;
 }
 
 const CUSTOMER_PROFILE_KEY = 'piknik51_customer_profile_v1';
@@ -95,6 +99,7 @@ export function CartDrawer({
   onRepeatOrder,
   onFinishTracking,
   onRefreshOrders,
+  onStartCheckout,
 }: CartDrawerProps) {
   const [step, setStep] = useState<'cart' | 'checkout' | 'confirmed'>('cart');
   const [deliveryType, setDeliveryType] = useState<'delivery' | 'pickup'>('delivery');
@@ -631,7 +636,22 @@ export function CartDrawer({
 
                 <ul className="divide-y divide-white/10">
                   {items.map((item) => {
-                    const qtyStep = getProductStep(item.product);
+                    const isWholeFish = isWholeFishSizeProduct(item.product);
+                    const matchedVariant = item.variantId
+                      ? item.product.variants?.find((v) => v.id === item.variantId)
+                      : undefined;
+                    const fishAvgWeight = isWholeFish
+                      ? getWholeFishAvgWeight(
+                          matchedVariant || {
+                            id: item.variantId || '',
+                            label: item.variantLabel || '',
+                          },
+                        )
+                      : 1;
+                    const fishCount = isWholeFish
+                      ? Math.max(1, Math.round(item.quantity / fishAvgWeight))
+                      : 0;
+                    const qtyStep = isWholeFish ? fishAvgWeight : getProductStep(item.product);
                     const unitPrice = getCartItemUnitPrice(item);
                     return (
                       <li key={item.key} className="py-4 flex gap-3.5">
@@ -651,7 +671,7 @@ export function CartDrawer({
                               </h3>
                               {item.variantLabel && (
                                 <span className="inline-block text-[11px] font-medium text-[#FACC15] mt-0.5">
-                                  Вариант: {item.variantLabel}
+                                  {isWholeFish ? `Размер: ${item.variantLabel}` : `Вариант: ${item.variantLabel}`}
                                 </span>
                               )}
                             </div>
@@ -667,6 +687,7 @@ export function CartDrawer({
 
                           <div className="text-xs text-white/60 mt-0.5 tabular-nums">
                             {formatPrice(unitPrice)} / {item.product.unit}
+                            {isWholeFish ? ` · точный вес при сборке` : ''}
                           </div>
 
                           <div className="flex items-center justify-between mt-3">
@@ -679,8 +700,10 @@ export function CartDrawer({
                               >
                                 <Minus className="w-3.5 h-3.5" />
                               </button>
-                              <span className="min-w-[52px] px-1 text-center text-xs font-semibold tabular-nums text-white">
-                                {formatQuantity(item.quantity, item.product.unit)}
+                              <span className="min-w-[52px] px-1.5 text-center text-xs font-semibold tabular-nums text-white">
+                                {isWholeFish
+                                  ? `${fishCount} ${pluralizeRu(fishCount, 'рыбина', 'рыбины', 'рыбин')} (~${formatQuantity(item.quantity, 'кг')})`
+                                  : formatQuantity(item.quantity, item.product.unit)}
                               </span>
                               <button
                                 type="button"
@@ -693,6 +716,7 @@ export function CartDrawer({
                             </div>
 
                             <span className="text-sm font-semibold text-[#FACC15] tabular-nums">
+                              {isWholeFish ? '~' : ''}
                               {formatPrice(Math.round(unitPrice * item.quantity))}
                             </span>
                           </div>
@@ -1033,7 +1057,10 @@ export function CartDrawer({
               {step === 'cart' ? (
                 <button
                   type="button"
-                  onClick={() => setStep('checkout')}
+                  onClick={() => {
+                    onStartCheckout?.(subtotal, items.length);
+                    setStep('checkout');
+                  }}
                   className="w-full h-11 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] transition-colors cursor-pointer"
                 >
                   Перейти к оформлению

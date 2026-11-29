@@ -37,7 +37,7 @@ export function HeroCategorySlider({
     deliveryNote: 'Бесплатная доставка от 1500 ₽',
     subtitle:
       'Горячие пельмени, крафтовые бургеры, хот-доги, шаурма, купаты, закуски, морсы и десерты. Скидка 10% на самовывоз.',
-    image: heroSlideShashlyk,
+    image: partnerFastfoodHero,
     isPartner: true,
     order: 0,
   };

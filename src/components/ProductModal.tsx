@@ -8,6 +8,9 @@ import {
   getInitialOrderWeight,
   getMinOrder,
   getProductStep,
+  getWholeFishAvgWeight,
+  isWholeFishSizeProduct,
+  pluralizeRu,
 } from '../types/store';
 import { ResilientImage } from './ResilientImage';
 
@@ -19,12 +22,14 @@ interface ProductModalProps {
 
 export function ProductModal({ product, onClose, onAddToCart }: ProductModalProps) {
   const [quantity, setQuantity] = useState(0.5);
+  const [fishCount, setFishCount] = useState(1);
   const [selectedVariantId, setSelectedVariantId] = useState<string | null>(null);
   const [justAdded, setJustAdded] = useState(false);
 
   useEffect(() => {
     if (product) {
       setQuantity(getInitialOrderWeight(product));
+      setFishCount(1);
       setSelectedVariantId(
         product.variants && product.variants.length > 0 ? product.variants[0].id : null,
       );
@@ -43,15 +48,20 @@ export function ProductModal({ product, onClose, onAddToCart }: ProductModalProp
 
   if (!product) return null;
 
+  const isWholeFish = isWholeFishSizeProduct(product);
   const step = getProductStep(product);
   const minOrd = getMinOrder(product);
   const variants = product.variants && product.variants.length > 0 ? product.variants : [];
   const activeVariant = variants.find((v) => v.id === selectedVariantId) || variants[0];
   const unitPrice = activeVariant ? activeVariant.price : product.price;
+  const avgFishWeight = isWholeFish ? getWholeFishAvgWeight(activeVariant) : 1;
+  const effectiveQty = isWholeFish
+    ? Math.round(fishCount * avgFishWeight * 10) / 10
+    : quantity;
 
   const handleAdd = () => {
     if (!product.inStock) return;
-    onAddToCart(product, quantity, activeVariant);
+    onAddToCart(product, effectiveQty, activeVariant);
     setJustAdded(true);
     window.setTimeout(() => {
       onClose();
@@ -114,11 +124,14 @@ export function ProductModal({ product, onClose, onAddToCart }: ProductModalProp
             {variants.length > 0 && (
               <div className="mt-4">
                 <div className="text-xs font-medium text-white/70 mb-2">
-                  Размер / вариант цены:
+                  {isWholeFish ? 'Размер рыбины:' : 'Размер / вариант цены:'}
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   {variants.map((v) => {
                     const isActive = activeVariant?.id === v.id;
+                    const fishEst = isWholeFish
+                      ? Math.round(v.price * getWholeFishAvgWeight(v))
+                      : null;
                     return (
                       <button
                         key={v.id}
@@ -138,6 +151,15 @@ export function ProductModal({ product, onClose, onAddToCart }: ProductModalProp
                         >
                           {formatPrice(v.price)} / {product.unit}
                         </div>
+                        {fishEst !== null && (
+                          <div
+                            className={`text-[11px] tabular-nums mt-0.5 ${
+                              isActive ? 'text-[#0C0D0D]/70' : 'text-white/50'
+                            }`}
+                          >
+                            ~{formatPrice(fishEst)} за рыбину
+                          </div>
+                        )}
                       </button>
                     );
                   })}
@@ -149,10 +171,13 @@ export function ProductModal({ product, onClose, onAddToCart }: ProductModalProp
           <div className="pt-4 border-t border-white/10">
             <div className="flex items-baseline justify-between mb-4">
               <span className="text-sm text-white/70">
-                Стоимость ({formatQuantity(quantity, product.unit)})
+                {isWholeFish
+                  ? `Стоимость (~${formatQuantity(effectiveQty, 'кг')})`
+                  : `Стоимость (${formatQuantity(quantity, product.unit)})`}
               </span>
               <span className="text-2xl font-semibold text-[#FACC15] tabular-nums">
-                {formatPrice(Math.round(unitPrice * quantity))}
+                {isWholeFish ? '~' : ''}
+                {formatPrice(Math.round(unitPrice * effectiveQty))}
               </span>
             </div>
 
@@ -161,20 +186,32 @@ export function ProductModal({ product, onClose, onAddToCart }: ProductModalProp
                 <div className="inline-flex items-center justify-between sm:justify-start border border-white/15 rounded-lg bg-[#0C0D0D] shrink-0">
                   <button
                     type="button"
-                    onClick={() =>
-                      setQuantity((q) => Math.max(minOrd, Math.round((q - step) * 10) / 10))
-                    }
+                    onClick={() => {
+                      if (isWholeFish) {
+                        setFishCount((c) => Math.max(1, c - 1));
+                      } else {
+                        setQuantity((q) => Math.max(minOrd, Math.round((q - step) * 10) / 10));
+                      }
+                    }}
                     aria-label="Уменьшить количество"
                     className="w-11 h-11 flex items-center justify-center text-white hover:text-[#FACC15] rounded-l-lg transition-transform active:scale-90 cursor-pointer"
                   >
                     <Minus className="w-4 h-4" />
                   </button>
-                  <span className="min-w-[60px] px-1 text-center text-sm font-semibold tabular-nums text-white">
-                    {formatQuantity(quantity, product.unit)}
+                  <span className="min-w-[68px] px-2 text-center text-sm font-semibold tabular-nums text-white">
+                    {isWholeFish
+                      ? `${fishCount} ${pluralizeRu(fishCount, 'рыбина', 'рыбины', 'рыбин')}`
+                      : formatQuantity(quantity, product.unit)}
                   </span>
                   <button
                     type="button"
-                    onClick={() => setQuantity((q) => Math.round((q + step) * 10) / 10)}
+                    onClick={() => {
+                      if (isWholeFish) {
+                        setFishCount((c) => c + 1);
+                      } else {
+                        setQuantity((q) => Math.round((q + step) * 10) / 10);
+                      }
+                    }}
                     aria-label="Увеличить количество"
                     className="w-11 h-11 flex items-center justify-center text-white hover:text-[#FACC15] rounded-r-lg transition-transform active:scale-90 cursor-pointer"
                   >

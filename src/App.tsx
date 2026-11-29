@@ -26,10 +26,16 @@ import { ActiveOrderTracker } from './components/ActiveOrderTracker';
 import { PwaInstallModal } from './components/PwaInstallModal';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { useMiniApp } from './hooks/useMiniApp';
+import {
+  detectAnalyticsPlatform,
+  getOrCreateVisitorId,
+  isAnalyticsRoute,
+  setAnalyticsSuppressed,
+  trackStoreEvent,
+} from './utils/analytics';
 
 const CART_STORAGE_KEY = 'piknik51_cart_v2';
 const MY_ORDER_REFS_KEY = 'piknik51_my_order_refs_v2';
-const VISITOR_ID_STORAGE_KEY = 'piknik_visitor_id_v1';
 const VISIT_PING_SESSION_KEY = 'piknik_visit_ping_ts';
 
 interface MyOrderRef {
@@ -132,20 +138,17 @@ export default function App() {
 
   const hasTrackedVisitRef = useRef(false);
   const platformSnapshotRef = useRef<'web' | 'pwa' | 'telegram' | 'max'>('web');
-  platformSnapshotRef.current =
-    miniAppPlatform === 'telegram'
-      ? 'telegram'
-      : miniAppPlatform === 'max'
-        ? 'max'
-        : isPwaInstalled
-          ? 'pwa'
-          : 'web';
+  platformSnapshotRef.current = detectAnalyticsPlatform(miniAppPlatform, isPwaInstalled);
 
   useEffect(() => {
-    if (hasTrackedVisitRef.current || isAdminLocation()) return;
+    setAnalyticsSuppressed(isAdminOpen);
+  }, [isAdminOpen]);
+
+  useEffect(() => {
+    if (hasTrackedVisitRef.current || isAdminLocation() || isAnalyticsRoute()) return;
 
     const timer = window.setTimeout(() => {
-      if (hasTrackedVisitRef.current || isAdminLocation()) return;
+      if (hasTrackedVisitRef.current || isAdminLocation() || isAnalyticsRoute()) return;
       try {
         const lastPingRaw = sessionStorage.getItem(VISIT_PING_SESSION_KEY);
         const lastPing = lastPingRaw ? Number(lastPingRaw) : 0;
@@ -159,20 +162,7 @@ export default function App() {
       }
 
       hasTrackedVisitRef.current = true;
-
-      let visitorId = '';
-      try {
-        visitorId = localStorage.getItem(VISITOR_ID_STORAGE_KEY) || '';
-        if (!/^[a-zA-Z0-9_-]{6,64}$/.test(visitorId)) {
-          visitorId =
-            typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-              ? crypto.randomUUID()
-              : `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-          localStorage.setItem(VISITOR_ID_STORAGE_KEY, visitorId);
-        }
-      } catch {
-        visitorId = '';
-      }
+      const visitorId = getOrCreateVisitorId();
 
       void fetch('/api/analytics/visit', {
         method: 'POST',
@@ -364,6 +354,41 @@ export default function App() {
     }
   }, [myOrderRefs]);
 
+  const handleCategoryChange = (catId: string) => {
+    setActiveCategory(catId);
+    const catName =
+      catId === 'all'
+        ? 'Все товары'
+        : categories.find((c) => c.id === catId)?.name || catId;
+    trackStoreEvent({
+      type: 'category_select',
+      platform: platformSnapshotRef.current,
+      categoryId: catId,
+      categoryName: catName,
+    });
+  };
+
+  const handleSelectProductView = (product: Product) => {
+    setSelectedProduct(product);
+    trackStoreEvent({
+      type: 'product_view',
+      platform: platformSnapshotRef.current,
+      productId: product.id,
+      productName: product.name,
+      categoryId: product.categoryId,
+      categoryName: product.categoryName,
+      amount: product.price,
+    });
+  };
+
+  const handleSearchTrack = useCallback((query: string) => {
+    trackStoreEvent({
+      type: 'search',
+      platform: platformSnapshotRef.current,
+      query,
+    });
+  }, []);
+
   const handleAddToCart = (
     product: Product,
     quantity?: number,
@@ -373,6 +398,19 @@ export default function App() {
     const chosenVariant =
       variant || (product.variants && product.variants.length > 0 ? product.variants[0] : undefined);
     const key = chosenVariant ? `${product.id}__${chosenVariant.id}` : product.id;
+    const unitPrice = chosenVariant ? chosenVariant.price : product.price;
+
+    trackStoreEvent({
+      type: 'add_to_cart',
+      platform: platformSnapshotRef.current,
+      productId: product.id,
+      productName: chosenVariant ? `${product.name} (${chosenVariant.label})` : product.name,
+      categoryId: product.categoryId,
+      categoryName: product.categoryName,
+      quantity: Math.round(qtyToAdd * 10) / 10,
+      unit: product.unit,
+      amount: Math.round(unitPrice * qtyToAdd),
+    });
 
     setCartItems((prev) => {
       const existing = prev.find((item) => item.key === key);
@@ -405,6 +443,23 @@ export default function App() {
   };
 
   const handleUpdateQuantity = (key: string, delta: number) => {
+    const targetItem = cartItems.find((i) => i.key === key);
+    if (targetItem && delta !== 0) {
+      const unitPrice = getCartItemUnitPrice(targetItem);
+      const absQty = Math.round(Math.abs(delta) * 10) / 10;
+      trackStoreEvent({
+        type: delta > 0 ? 'add_to_cart' : 'remove_from_cart',
+        platform: platformSnapshotRef.current,
+        productId: targetItem.product.id,
+        productName: targetItem.variantLabel
+          ? `${targetItem.product.name} (${targetItem.variantLabel})`
+          : targetItem.product.name,
+        quantity: absQty,
+        unit: targetItem.product.unit,
+        amount: Math.round(unitPrice * absQty),
+      });
+    }
+
     setCartItems((prev) =>
       prev
         .map((item) => {
@@ -417,6 +472,21 @@ export default function App() {
   };
 
   const handleRemoveItem = (key: string) => {
+    const targetItem = cartItems.find((i) => i.key === key);
+    if (targetItem) {
+      const unitPrice = getCartItemUnitPrice(targetItem);
+      trackStoreEvent({
+        type: 'remove_from_cart',
+        platform: platformSnapshotRef.current,
+        productId: targetItem.product.id,
+        productName: targetItem.variantLabel
+          ? `${targetItem.product.name} (${targetItem.variantLabel})`
+          : targetItem.product.name,
+        quantity: targetItem.quantity,
+        unit: targetItem.product.unit,
+        amount: Math.round(unitPrice * targetItem.quantity),
+      });
+    }
     setCartItems((prev) => prev.filter((item) => item.key !== key));
   };
 
@@ -425,6 +495,12 @@ export default function App() {
   };
 
   const handleOrderCreated = (order: Order) => {
+    trackStoreEvent({
+      type: 'order_submit',
+      platform: platformSnapshotRef.current,
+      amount: order.total,
+      quantity: order.items.length,
+    });
     setMyOrders((prev) => [order, ...prev]);
     if (order.viewToken) {
       setMyOrderRefs((prev) => [{ id: order.id, viewToken: order.viewToken! }, ...prev]);
@@ -545,7 +621,15 @@ export default function App() {
         subtotal={subtotal}
         activeTrackedCount={activeTrackedOrders.length}
         isPwaInstalled={isAppMode}
-        onOpenCart={() => setIsCartOpen(true)}
+        onOpenCart={() => {
+          trackStoreEvent({
+            type: 'open_cart',
+            platform: platformSnapshotRef.current,
+            amount: subtotal,
+            quantity: totalItems,
+          });
+          setIsCartOpen(true);
+        }}
         onOpenHistory={() => {
           refreshMyOrders();
           setIsHistoryOpen(true);
@@ -559,7 +643,7 @@ export default function App() {
             categories={categories}
             products={products}
             isPwaInstalled={isAppMode}
-            onSelectCategory={(catId) => setActiveCategory(catId)}
+            onSelectCategory={handleCategoryChange}
           />
         )}
         <CatalogSection
@@ -567,17 +651,27 @@ export default function App() {
           products={products}
           activeCategory={activeCategory}
           compactTop={isAppMode}
-          onChangeCategory={setActiveCategory}
-          onSelectProduct={(product) => setSelectedProduct(product)}
+          onChangeCategory={handleCategoryChange}
+          onSelectProduct={handleSelectProductView}
           onQuickAdd={(product) => {
             if (product.unit === 'шт') {
               handleAddToCart(product);
             } else {
+              trackStoreEvent({
+                type: 'product_view',
+                platform: platformSnapshotRef.current,
+                productId: product.id,
+                productName: product.name,
+                categoryId: product.categoryId,
+                categoryName: product.categoryName,
+                amount: product.price,
+              });
               setWeightPickerProduct(product);
             }
           }}
           onUpdateQuantity={handleUpdateQuantity}
           getProductQuantity={getProductQuantity}
+          onSearchTrack={handleSearchTrack}
         />
         <DeliverySection />
       </main>
@@ -619,6 +713,14 @@ export default function App() {
         onFinishTracking={handleFinishTracking}
         onRefreshOrders={() => {
           void refreshMyOrders();
+        }}
+        onStartCheckout={(curSubtotal, itemCount) => {
+          trackStoreEvent({
+            type: 'start_checkout',
+            platform: platformSnapshotRef.current,
+            amount: curSubtotal,
+            quantity: itemCount,
+          });
         }}
       />
 

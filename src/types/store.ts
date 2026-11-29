@@ -43,6 +43,25 @@ export function getMinOrder(product: Pick<Product, 'unit'>): number {
   return product.unit === 'кг' ? 0.1 : 1;
 }
 
+export function isWholeFishSizeProduct(product: Pick<Product, 'id' | 'variants'>): boolean {
+  if (product.id === '286458') return true;
+  if (!product.variants || product.variants.length === 0) return false;
+  return product.variants.every((v) => /^\d+\s*\/\s*\d+/.test(v.label.trim()));
+}
+
+export function getWholeFishAvgWeight(variant?: Pick<ProductVariant, 'id' | 'label'>): number {
+  const source = `${variant?.label || ''} ${variant?.id || ''}`;
+  const match = source.match(/(\d+(?:[.,]\d+)?)\s*[-/]\s*(\d+(?:[.,]\d+)?)/);
+  if (match) {
+    const a = Number(match[1].replace(',', '.'));
+    const b = Number(match[2].replace(',', '.'));
+    if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b >= a) {
+      return Math.round(((a + b) / 2) * 10) / 10;
+    }
+  }
+  return 2.5;
+}
+
 export function formatQuantity(qty: number, unit?: string): string {
   const rounded = Math.round(qty * 10) / 10;
   const formatted = String(rounded).replace('.', ',');
@@ -167,6 +186,98 @@ export interface DailyVisitStats {
   };
 }
 
+export type ActivityEventType =
+  | 'visit'
+  | 'category_select'
+  | 'search'
+  | 'product_view'
+  | 'add_to_cart'
+  | 'remove_from_cart'
+  | 'open_cart'
+  | 'start_checkout'
+  | 'order_submit';
+
+export type AnalyticsPlatform = 'web' | 'pwa' | 'telegram' | 'max';
+
+export interface ActivityEventRecord {
+  id: string;
+  ts: number;
+  dateIso: string;
+  hourMsk: number;
+  visitorId: string;
+  platform: AnalyticsPlatform;
+  type: ActivityEventType;
+  productId?: string;
+  productName?: string;
+  categoryId?: string;
+  categoryName?: string;
+  quantity?: number;
+  unit?: string;
+  amount?: number;
+  query?: string;
+}
+
+export interface ProductBehaviorStat {
+  productId: string;
+  productName: string;
+  views: number;
+  adds: number;
+  removes: number;
+  totalQty: number;
+  unit?: string;
+  totalAmount: number;
+}
+
+export interface CategoryBehaviorStat {
+  categoryId: string;
+  categoryName: string;
+  clicks: number;
+}
+
+export interface SearchQueryStat {
+  query: string;
+  count: number;
+  lastTs: number;
+}
+
+export interface ActiveVisitorSummary {
+  visitorId: string;
+  platform: AnalyticsPlatform;
+  lastTs: number;
+  lastActionType: ActivityEventType;
+  lastDetail?: string;
+  eventsCount: number;
+}
+
+export interface HourlyActivityBucket {
+  hour: number;
+  visits: number;
+  adds: number;
+  orders: number;
+}
+
+export interface BehaviorAnalyticsSummary {
+  activeVisitorsNow: ActiveVisitorSummary[];
+  funnel: {
+    visits: number;
+    productViewVisitors: number;
+    productViewEvents: number;
+    addToCartVisitors: number;
+    addToCartEvents: number;
+    openCartVisitors: number;
+    openCartEvents: number;
+    checkoutVisitors: number;
+    checkoutEvents: number;
+    orderCount: number;
+  };
+  topAddedProducts: ProductBehaviorStat[];
+  topViewedProducts: ProductBehaviorStat[];
+  topCategories: CategoryBehaviorStat[];
+  topSearches: SearchQueryStat[];
+  hourlyActivity: HourlyActivityBucket[];
+  recentEvents: ActivityEventRecord[];
+}
+
 export interface VisitAnalyticsSummary {
   period: {
     uniqueVisitors: number;
@@ -193,6 +304,7 @@ export interface VisitAnalyticsSummary {
     uniqueVisitors: number;
     totalViews: number;
   };
+  behavior?: BehaviorAnalyticsSummary;
 }
 
 export const DEFAULT_STORE_SETTINGS: StoreSettings = {
