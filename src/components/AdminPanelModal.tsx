@@ -1735,11 +1735,11 @@ export function AdminPanelModal({
                           className="border border-white/10 rounded-xl p-5 bg-[#171918] space-y-3"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-3">
-                            <div>
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="font-semibold text-[#FACC15] tabular-nums">
                                 Заказ {order.orderNumber}
                               </span>
-                              <span className="text-xs text-white/55 ml-2 tabular-nums">
+                              <span className="text-xs text-white/55 tabular-nums">
                                 {new Intl.DateTimeFormat('ru-RU', {
                                   day: 'numeric',
                                   month: 'short',
@@ -1747,6 +1747,11 @@ export function AdminPanelModal({
                                   minute: '2-digit',
                                 }).format(new Date(order.createdAt))}
                               </span>
+                              {order.completedByCustomer && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-medium text-emerald-300">
+                                  Завершён клиентом
+                                </span>
+                              )}
                             </div>
 
                             <div className="flex items-center gap-2">
@@ -2134,11 +2139,11 @@ export function AdminPanelModal({
                           className="border border-white/10 rounded-xl p-4 sm:p-5 bg-[#171918] space-y-3"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-3">
-                            <div>
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="font-semibold text-[#FACC15] tabular-nums">
                                 Заказ {order.orderNumber}
                               </span>
-                              <span className="text-xs text-white/55 ml-2 tabular-nums">
+                              <span className="text-xs text-white/55 tabular-nums">
                                 {new Intl.DateTimeFormat('ru-RU', {
                                   day: 'numeric',
                                   month: 'short',
@@ -2147,6 +2152,11 @@ export function AdminPanelModal({
                                   minute: '2-digit',
                                 }).format(new Date(order.createdAt))}
                               </span>
+                              {order.completedByCustomer && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-medium text-emerald-300">
+                                  Завершён клиентом
+                                </span>
+                              )}
                             </div>
 
                             <select

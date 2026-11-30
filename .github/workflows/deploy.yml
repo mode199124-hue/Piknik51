@@ -18,11 +18,44 @@ jobs:
           script: |
             set -e
             cd /var/www/piknik
+
+            BACKUP_ROOT="/var/www/piknik-data"
+            mkdir -p "$BACKUP_ROOT/backups" "$BACKUP_ROOT/uploads"
+
+            echo ">>> 0. backup live data & analytics"
+            STAMP=$(date +%Y%m%d-%H%M%S)
+            SNAP_DIR="$BACKUP_ROOT/backups/$STAMP"
+            mkdir -p "$SNAP_DIR"
+            [ -f data/store.json ] && cp -a data/store.json "$SNAP_DIR/store.json"
+            [ -f data/analytics.json ] && cp -a data/analytics.json "$SNAP_DIR/analytics.json"
+            [ -f data/customers.json ] && cp -a data/customers.json "$SNAP_DIR/customers.json"
+            [ -f data/auth.json ] && cp -a data/auth.json "$SNAP_DIR/auth.json"
+            ls -1dt "$BACKUP_ROOT/backups"/*/ 2>/dev/null | tail -n +21 | xargs -r rm -rf
+
+            [ -f data/store.json ] && cp -a data/store.json "$BACKUP_ROOT/live-store.json"
+            [ -f data/analytics.json ] && cp -a data/analytics.json "$BACKUP_ROOT/live-analytics.json"
+            [ -f data/customers.json ] && cp -a data/customers.json "$BACKUP_ROOT/live-customers.json"
+            [ -f data/auth.json ] && cp -a data/auth.json "$BACKUP_ROOT/live-auth.json"
+            if [ -d public/uploads ]; then
+              cp -a public/uploads/. "$BACKUP_ROOT/uploads/" 2>/dev/null || true
+            fi
+
             echo ">>> 1. git reset"
             git fetch origin main
             git reset --hard origin/main
             chmod -R u+w .aistudio 2>/dev/null || true
             rm -rf public/setup-vps.sh public/assets/aistudio .aistudio
+
+            echo ">>> 1b. restore & merge live data"
+            mkdir -p data public/uploads
+            [ -f "$BACKUP_ROOT/live-analytics.json" ] && cp -a "$BACKUP_ROOT/live-analytics.json" data/analytics.json
+            [ -f "$BACKUP_ROOT/live-customers.json" ] && cp -a "$BACKUP_ROOT/live-customers.json" data/customers.json
+            [ -f "$BACKUP_ROOT/live-auth.json" ] && cp -a "$BACKUP_ROOT/live-auth.json" data/auth.json
+            if [ -d "$BACKUP_ROOT/uploads" ]; then
+              cp -a "$BACKUP_ROOT/uploads/." public/uploads/ 2>/dev/null || true
+            fi
+            node scripts/deploy-merge-store.mjs "$BACKUP_ROOT"
+
             echo ">>> 2. compress jpg"
             compress-jpg --max=0 src/assets/images
             echo ">>> 3. npm install"

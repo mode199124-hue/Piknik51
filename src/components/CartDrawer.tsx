@@ -1,4 +1,4 @@
-import { useEffect, useState, FormEvent, useMemo } from 'react';
+import { useEffect, useState, FormEvent, useMemo, useRef } from 'react';
 import {
   X,
   Plus,
@@ -18,6 +18,8 @@ import {
   DELIVERY_TIME_SLOTS,
   Order,
   STORE_INFO,
+  SavedAddress,
+  fetchServerCustomerProfile,
   formatPrice,
   formatQuantity,
   getCartItemUnitPrice,
@@ -27,9 +29,14 @@ import {
   getProductStep,
   getWholeFishAvgWeight,
   isWholeFishSizeProduct,
+  loadSavedAddresses,
+  mergeSavedAddresses,
   pluralizeRu,
+  saveSavedAddressesList,
+  saveServerCustomerProfile,
   upsertSavedAddress,
 } from '../types/store';
+import { getOrCreateVisitorId } from '../utils/analytics';
 import { CONSENT_PAGE_CONTENT, CONSENT_PAGE_TITLE } from '../data/legalTexts';
 import { ResilientImage } from './ResilientImage';
 import { CheckoutMapPicker } from './CheckoutMapPicker';
@@ -166,6 +173,93 @@ export function CartDrawer({
   const [formError, setFormError] = useState('');
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
   const [savedAddressesVersion, setSavedAddressesVersion] = useState(0);
+  const serverSyncDoneRef = useRef(false);
+  const syncTimerRef = useRef<number | null>(null);
+
+  const customerIdentity = useMemo(
+    () => ({
+      visitorId: getOrCreateVisitorId(),
+      platform: miniAppPlatform || undefined,
+      userId: miniAppUserId || undefined,
+    }),
+    [miniAppPlatform, miniAppUserId],
+  );
+
+  // Hydrate customer profile and saved addresses from server
+  useEffect(() => {
+    let active = true;
+    void fetchServerCustomerProfile(customerIdentity).then((remote) => {
+      if (!active || !remote) return;
+      serverSyncDoneRef.current = true;
+
+      if (remote.customerName) {
+        setCustomerName((prev) => (prev.trim() ? prev : remote.customerName));
+      }
+      if (remote.phone && remote.phone !== '+7') {
+        setPhone((prev) => (!prev.trim() || prev.trim() === '+7' ? remote.phone : prev));
+      }
+      if (remote.address) {
+        setAddress((prev) => (prev.trim() ? prev : remote.address));
+      }
+      if (remote.apartment) {
+        setApartment((prev) => (prev.trim() ? prev : remote.apartment));
+      }
+
+      const localAddrs = loadSavedAddresses();
+      const merged = mergeSavedAddresses(remote.savedAddresses || [], localAddrs);
+      if (merged.length > 0) {
+        saveSavedAddressesList(merged);
+        setSavedAddressesVersion((v) => v + 1);
+      }
+
+      // If local had addresses/fields not yet on server, sync them back
+      const localProfile = loadSavedProfile();
+      const needsUpload =
+        merged.length > (remote.savedAddresses?.length || 0) ||
+        (!remote.customerName && localProfile.customerName) ||
+        ((!remote.phone || remote.phone === '+7') && localProfile.phone && localProfile.phone !== '+7') ||
+        (!remote.address && localProfile.address);
+
+      if (needsUpload) {
+        void saveServerCustomerProfile(customerIdentity, {
+          customerName: localProfile.customerName || remote.customerName,
+          phone: localProfile.phone !== '+7' ? localProfile.phone : remote.phone,
+          address: localProfile.address || remote.address,
+          apartment: localProfile.apartment || remote.apartment,
+          savedAddresses: merged,
+        });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [customerIdentity, isOpen]);
+
+  // Debounced server sync when customer edits checkout profile fields
+  useEffect(() => {
+    if (!serverSyncDoneRef.current) return;
+    const isPickupAddr = STORE_INFO.addresses.some((a) => a.street === address);
+    const hasAnyValue =
+      customerName.trim().length >= 2 ||
+      phone.replace(/\D/g, '').length >= 11 ||
+      (!isPickupAddr && deliveryType === 'delivery' && address.trim().length >= 3);
+    if (!hasAnyValue) return;
+
+    if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = window.setTimeout(() => {
+      void saveServerCustomerProfile(customerIdentity, {
+        ...(customerName.trim() ? { customerName: customerName.trim() } : {}),
+        ...(phone.replace(/\D/g, '').length >= 4 ? { phone: phone.trim() } : {}),
+        ...(deliveryType === 'delivery' && !isPickupAddr && address.trim()
+          ? { address: address.trim(), apartment: apartment.trim() }
+          : {}),
+      });
+    }, 900);
+
+    return () => {
+      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    };
+  }, [customerName, phone, address, apartment, deliveryType, customerIdentity]);
 
   const handleClose = () => {
     if (step === 'confirmed') {
@@ -297,6 +391,7 @@ export function CartDrawer({
           deliveryFee,
           total,
           sourcePlatform: miniAppPlatform || 'web',
+          visitorId: customerIdentity.visitorId || undefined,
           customerTelegramChatId: miniAppPlatform === 'telegram' ? miniAppUserId : undefined,
           customerMaxChatId: miniAppPlatform === 'max' ? miniAppUserId : undefined,
           customerUsername: miniAppUserHandle || undefined,
@@ -312,11 +407,23 @@ export function CartDrawer({
 
       const createdOrder = (await res.json()) as Order;
       if (deliveryType === 'delivery') {
-        upsertSavedAddress({
+        const nextSaved = upsertSavedAddress({
           address: normalizedAddress,
           apartment: apartment.trim(),
         });
         setSavedAddressesVersion((v) => v + 1);
+        void saveServerCustomerProfile(customerIdentity, {
+          customerName: customerName.trim(),
+          phone: phone.trim(),
+          address: normalizedAddress,
+          apartment: apartment.trim(),
+          savedAddresses: nextSaved,
+        });
+      } else {
+        void saveServerCustomerProfile(customerIdentity, {
+          customerName: customerName.trim(),
+          phone: phone.trim(),
+        });
       }
       setConfirmedOrder(createdOrder);
       onOrderCreated(createdOrder);
@@ -740,6 +847,12 @@ export function CartDrawer({
                     setFormError('');
                   }}
                   onChangeApartment={setApartment}
+                  onSavedAddressesChange={(next: SavedAddress[]) => {
+                    void saveServerCustomerProfile(customerIdentity, {
+                      savedAddresses: next,
+                      replaceAddresses: true,
+                    });
+                  }}
                 />
 
                 {!meetsMinOrder && (

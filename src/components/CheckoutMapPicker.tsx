@@ -21,6 +21,7 @@ interface CheckoutMapPickerProps {
   onChangeDeliveryType: (mode: 'delivery' | 'pickup') => void;
   onChangeAddress: (address: string) => void;
   onChangeApartment: (apartment: string) => void;
+  onSavedAddressesChange?: (next: SavedAddress[]) => void;
 }
 
 declare global {
@@ -39,6 +40,7 @@ export function CheckoutMapPicker({
   onChangeDeliveryType,
   onChangeAddress,
   onChangeApartment,
+  onSavedAddressesChange,
 }: CheckoutMapPickerProps) {
   const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -387,12 +389,15 @@ export function CheckoutMapPicker({
       lng: lastPickedCoordsRef.current?.lng,
     });
     setSavedAddresses(updated);
+    onSavedAddressesChange?.(updated);
     setIsSavingAddressOpen(false);
     setCustomAddressLabel('');
   };
 
   const handleRemoveSavedAddress = (id: string) => {
-    setSavedAddresses(removeSavedAddress(id));
+    const next = removeSavedAddress(id);
+    setSavedAddresses(next);
+    onSavedAddressesChange?.(next);
   };
 
   const applyGeolocationCoords = async (latitude: number, longitude: number) => {

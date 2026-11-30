@@ -12,14 +12,28 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const DATA_DIR = path.resolve(__dirname, 'data');
+const REPO_DATA_DIR = path.resolve(__dirname, 'data');
+const DATA_DIR = process.env.PIKNIK_DATA_DIR?.trim()
+  ? path.resolve(process.env.PIKNIK_DATA_DIR.trim())
+  : REPO_DATA_DIR;
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
-const SEED_PATH = path.join(DATA_DIR, 'seedStore.json');
+const ANALYTICS_PATH = path.join(DATA_DIR, 'analytics.json');
+const CUSTOMERS_PATH = path.join(DATA_DIR, 'customers.json');
+const SEED_PATH = path.join(REPO_DATA_DIR, 'seedStore.json');
 const AUTH_PATH = path.join(DATA_DIR, 'auth.json');
-const UPLOADS_DIR = path.resolve(__dirname, 'public', 'uploads');
+const UPLOADS_DIR = process.env.PIKNIK_UPLOADS_DIR?.trim()
+  ? path.resolve(process.env.PIKNIK_UPLOADS_DIR.trim())
+  : path.resolve(__dirname, 'public', 'uploads');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+  fs.renameSync(tmpPath, filePath);
+}
 
 export interface CategoryRecord {
   id: string;
@@ -105,6 +119,7 @@ export interface OrderRecord {
   status: OrderStatus;
   trackingFinished?: boolean;
   trackingFinishedAt?: string;
+  completedByCustomer?: boolean;
   viewToken?: string;
   telegramMessages?: TelegramMessageRef[];
   sourcePlatform?: 'telegram' | 'max' | 'web';
@@ -137,12 +152,13 @@ function loadAuthConfig(): AuthConfig {
   const initial: AuthConfig = {
     sessionSecret: crypto.randomBytes(32).toString('hex'),
   };
-  fs.writeFileSync(AUTH_PATH, JSON.stringify(initial, null, 2), 'utf-8');
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  writeJsonAtomic(AUTH_PATH, initial);
   return initial;
 }
 
 function saveAuthConfig(cfg: AuthConfig): void {
-  fs.writeFileSync(AUTH_PATH, JSON.stringify(cfg, null, 2), 'utf-8');
+  writeJsonAtomic(AUTH_PATH, cfg);
 }
 
 function getSessionSecret(): string {
@@ -414,8 +430,322 @@ function loadStore(): StoreDatabase {
   return empty;
 }
 
+interface AnalyticsDatabase {
+  visitAnalytics: Record<string, DailyVisitRecord>;
+  activityEvents: ActivityEventRecord[];
+}
+
+function loadAnalytics(): AnalyticsDatabase {
+  if (fs.existsSync(ANALYTICS_PATH)) {
+    try {
+      const raw = fs.readFileSync(ANALYTICS_PATH, 'utf-8');
+      const parsed = JSON.parse(raw) as Partial<AnalyticsDatabase>;
+      return {
+        visitAnalytics:
+          parsed.visitAnalytics && typeof parsed.visitAnalytics === 'object'
+            ? parsed.visitAnalytics
+            : {},
+        activityEvents: Array.isArray(parsed.activityEvents) ? parsed.activityEvents : [],
+      };
+    } catch {
+      // Fall through to migration/empty
+    }
+  }
+
+  // One-time migration from legacy store.json if analytics were previously stored there
+  if (fs.existsSync(STORE_PATH)) {
+    try {
+      const rawStore = fs.readFileSync(STORE_PATH, 'utf-8');
+      const parsedStore = JSON.parse(rawStore) as Partial<StoreDatabase>;
+      const migrated: AnalyticsDatabase = {
+        visitAnalytics:
+          parsedStore.visitAnalytics && typeof parsedStore.visitAnalytics === 'object'
+            ? parsedStore.visitAnalytics
+            : {},
+        activityEvents: Array.isArray(parsedStore.activityEvents)
+          ? parsedStore.activityEvents
+          : [],
+      };
+      if (
+        Object.keys(migrated.visitAnalytics).length > 0 ||
+        migrated.activityEvents.length > 0
+      ) {
+        writeJsonAtomic(ANALYTICS_PATH, migrated);
+      }
+      return migrated;
+    } catch {
+      // Ignore
+    }
+  }
+
+  return {
+    visitAnalytics: {},
+    activityEvents: [],
+  };
+}
+
+function saveAnalytics(analyticsDb: AnalyticsDatabase): void {
+  writeJsonAtomic(ANALYTICS_PATH, analyticsDb);
+}
+
 function saveStore(db: StoreDatabase): void {
-  fs.writeFileSync(STORE_PATH, JSON.stringify(db, null, 2), 'utf-8');
+  writeJsonAtomic(STORE_PATH, db);
+}
+
+interface SavedAddressRecord {
+  id: string;
+  label?: string;
+  address: string;
+  apartment?: string;
+  lat?: number;
+  lng?: number;
+}
+
+interface CustomerProfileRecord {
+  key: string;
+  customerName: string;
+  phone: string;
+  address: string;
+  apartment: string;
+  savedAddresses: SavedAddressRecord[];
+  updatedAt: string;
+}
+
+interface CustomersDatabase {
+  profiles: Record<string, CustomerProfileRecord>;
+}
+
+const CUSTOMER_COOKIE_NAME = 'piknik_client_id';
+const PICKUP_STREET_LIST = [
+  'г. Кандалакша, ул. Советская, д. 16',
+  'г. Кандалакша, ул. Спекова, д. 56',
+].map((s) => s.toLowerCase());
+
+function loadCustomersDb(): CustomersDatabase {
+  if (fs.existsSync(CUSTOMERS_PATH)) {
+    try {
+      const raw = fs.readFileSync(CUSTOMERS_PATH, 'utf-8');
+      const parsed = JSON.parse(raw) as Partial<CustomersDatabase>;
+      if (parsed.profiles && typeof parsed.profiles === 'object') {
+        return { profiles: parsed.profiles };
+      }
+    } catch {
+      // Fall through to empty
+    }
+  }
+  return { profiles: {} };
+}
+
+function saveCustomersDb(cdb: CustomersDatabase): void {
+  writeJsonAtomic(CUSTOMERS_PATH, cdb);
+}
+
+function createSignedClientCookieValue(clientId: string): string {
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`cust:${clientId}`)
+    .digest('hex')
+    .slice(0, 32);
+  return `${clientId}.${sig}`;
+}
+
+function verifySignedClientCookieValue(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const parts = raw.split('.');
+  if (parts.length !== 2) return null;
+  const [clientId, sig] = parts;
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(clientId)) return null;
+  const expected = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`cust:${clientId}`)
+    .digest('hex')
+    .slice(0, 32);
+  return safeEqualString(sig, expected) ? clientId : null;
+}
+
+function setCustomerClientCookie(req: Request, res: Response, clientId: string): void {
+  const value = createSignedClientCookieValue(clientId);
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  const isHttps = req.secure || forwardedProto.includes('https');
+  const parts = [
+    `${CUSTOMER_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${365 * 24 * 60 * 60}`,
+    isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax',
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function normalizeCustomerAddresses(rawList: unknown): SavedAddressRecord[] {
+  if (!Array.isArray(rawList)) return [];
+  const seen = new Set<string>();
+  const out: SavedAddressRecord[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<SavedAddressRecord>;
+    const addr = typeof rec.address === 'string' ? rec.address.trim().slice(0, 200) : '';
+    if (!addr || PICKUP_STREET_LIST.includes(addr.toLowerCase())) continue;
+    const apt = typeof rec.apartment === 'string' ? rec.apartment.trim().slice(0, 80) : '';
+    const dedupeKey = `${addr.toLowerCase().replace(/\s+/g, ' ')}|${apt.toLowerCase().replace(/\s+/g, ' ')}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const label = typeof rec.label === 'string' ? rec.label.trim().slice(0, 40) : '';
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim().slice(0, 64)
+        : `addr_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    out.push({
+      id,
+      address: addr,
+      ...(apt ? { apartment: apt } : {}),
+      ...(label ? { label } : {}),
+      ...(typeof rec.lat === 'number' && Number.isFinite(rec.lat) ? { lat: rec.lat } : {}),
+      ...(typeof rec.lng === 'number' && Number.isFinite(rec.lng) ? { lng: rec.lng } : {}),
+    });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+function mergeServerSavedAddresses(
+  primary: SavedAddressRecord[],
+  secondary: SavedAddressRecord[],
+): SavedAddressRecord[] {
+  return normalizeCustomerAddresses([...primary, ...secondary]);
+}
+
+function resolveCustomerLookupKeys(opts: {
+  platform?: unknown;
+  miniAppUserId?: unknown;
+  visitorId?: unknown;
+  cookieClientId?: string | null;
+}): { primaryKey: string | null; lookupKeys: string[] } {
+  const keys: string[] = [];
+  const platform = typeof opts.platform === 'string' ? opts.platform.trim().toLowerCase() : '';
+  const miniId =
+    typeof opts.miniAppUserId === 'string'
+      ? opts.miniAppUserId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
+      : '';
+  if ((platform === 'telegram' || platform === 'max') && miniId) {
+    keys.push(`${platform}:${miniId}`);
+  }
+  if (opts.cookieClientId) {
+    keys.push(`cookie:${opts.cookieClientId}`);
+  }
+  const visitor =
+    typeof opts.visitorId === 'string' ? opts.visitorId.trim() : '';
+  if (visitor && /^[a-zA-Z0-9_-]{6,64}$/.test(visitor)) {
+    keys.push(`visitor:${visitor}`);
+  }
+  return {
+    primaryKey: keys[0] || null,
+    lookupKeys: Array.from(new Set(keys)),
+  };
+}
+
+function upsertCustomerProfileRecord(
+  lookupKeys: string[],
+  patch: {
+    customerName?: string;
+    phone?: string;
+    address?: string;
+    apartment?: string;
+    savedAddresses?: SavedAddressRecord[];
+    upsertAddress?: { address: string; apartment?: string };
+    replaceAddresses?: boolean;
+  },
+): CustomerProfileRecord | null {
+  if (lookupKeys.length === 0) return null;
+  const cdb = loadCustomersDb();
+  let existing: CustomerProfileRecord | null = null;
+  for (const key of lookupKeys) {
+    if (cdb.profiles[key]) {
+      existing = cdb.profiles[key];
+      break;
+    }
+  }
+
+  // Merge addresses from all matching keys so switching from web -> miniapp keeps everything
+  let mergedAddresses = existing?.savedAddresses ? [...existing.savedAddresses] : [];
+  for (const key of lookupKeys) {
+    const p = cdb.profiles[key];
+    if (p && p !== existing && Array.isArray(p.savedAddresses)) {
+      mergedAddresses = mergeServerSavedAddresses(mergedAddresses, p.savedAddresses);
+    }
+  }
+
+  if (Array.isArray(patch.savedAddresses)) {
+    mergedAddresses = patch.replaceAddresses
+      ? normalizeCustomerAddresses(patch.savedAddresses)
+      : mergeServerSavedAddresses(normalizeCustomerAddresses(patch.savedAddresses), mergedAddresses);
+  }
+
+  if (patch.upsertAddress && patch.upsertAddress.address.trim()) {
+    const cleanAddr = patch.upsertAddress.address.trim().slice(0, 200);
+    if (!PICKUP_STREET_LIST.includes(cleanAddr.toLowerCase())) {
+      const cleanApt = (patch.upsertAddress.apartment || '').trim().slice(0, 80);
+      const existingMatch = mergedAddresses.find(
+        (a) =>
+          a.address.toLowerCase().replace(/\s+/g, ' ') === cleanAddr.toLowerCase().replace(/\s+/g, ' ') &&
+          (a.apartment || '').toLowerCase().replace(/\s+/g, ' ') === cleanApt.toLowerCase().replace(/\s+/g, ' '),
+      );
+      const entry: SavedAddressRecord = {
+        id: existingMatch?.id || `addr_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        address: cleanAddr,
+        ...(cleanApt ? { apartment: cleanApt } : {}),
+        ...(existingMatch?.label ? { label: existingMatch.label } : {}),
+        ...(typeof existingMatch?.lat === 'number' ? { lat: existingMatch.lat } : {}),
+        ...(typeof existingMatch?.lng === 'number' ? { lng: existingMatch.lng } : {}),
+      };
+      mergedAddresses = normalizeCustomerAddresses([entry, ...mergedAddresses]);
+    }
+  }
+
+  const canonicalKey = lookupKeys[0];
+  const nextAddressRaw =
+    typeof patch.address === 'string' ? patch.address.trim().slice(0, 200) : existing?.address || '';
+  const nextAddress =
+    nextAddressRaw && !PICKUP_STREET_LIST.includes(nextAddressRaw.toLowerCase())
+      ? nextAddressRaw
+      : existing?.address || '';
+
+  const record: CustomerProfileRecord = {
+    key: canonicalKey,
+    customerName:
+      typeof patch.customerName === 'string' && patch.customerName.trim()
+        ? patch.customerName.trim().slice(0, 120)
+        : existing?.customerName || '',
+    phone:
+      typeof patch.phone === 'string' && patch.phone.trim() && patch.phone.trim() !== '+7'
+        ? patch.phone.trim().slice(0, 32)
+        : existing?.phone || '',
+    address: nextAddress,
+    apartment:
+      typeof patch.apartment === 'string'
+        ? patch.apartment.trim().slice(0, 80)
+        : existing?.apartment || '',
+    savedAddresses: mergedAddresses,
+    updatedAt: new Date().toISOString(),
+  };
+
+  for (const key of lookupKeys) {
+    cdb.profiles[key] = record;
+  }
+
+  // Cap stored customer profiles to prevent unbounded growth (keep newest 5000 keys)
+  const keys = Object.keys(cdb.profiles);
+  if (keys.length > 5000) {
+    keys
+      .sort((a, b) => (cdb.profiles[a]?.updatedAt || '').localeCompare(cdb.profiles[b]?.updatedAt || ''))
+      .slice(0, keys.length - 5000)
+      .forEach((oldKey) => {
+        delete cdb.profiles[oldKey];
+      });
+  }
+
+  saveCustomersDb(cdb);
+  return record;
 }
 
 function escapeHtml(text: string): string {
@@ -480,9 +810,14 @@ function buildTelegramOrderText(order: OrderRecord): string {
     })
     .join('\n');
 
+  const statusLabel =
+    order.status === 'Выполнен' && order.completedByCustomer
+      ? '🏁 Выполнен (завершён клиентом)'
+      : getStatusBadge(order.status);
+
   return [
     `🏷 <b>ПИКНИК · Заказ ${escapeHtml(order.orderNumber)}</b>`,
-    `📌 <b>Статус:</b> ${escapeHtml(getStatusBadge(order.status))}`,
+    `📌 <b>Статус:</b> ${escapeHtml(statusLabel)}`,
     '',
     `👤 <b>Клиент:</b> ${escapeHtml(order.customerName)}`,
     `📞 <b>Телефон:</b> ${escapeHtml(order.phone)}`,
@@ -594,6 +929,9 @@ async function sendTelegramOrderNotification(orderId: string): Promise<void> {
     if (idx !== -1) {
       latestDb.orders[idx].telegramMessages = sentRefs;
       saveStore(latestDb);
+      if (latestDb.orders[idx].status !== order.status || latestDb.orders[idx].completedByCustomer) {
+        await syncTelegramOrderMessages(latestDb.orders[idx]);
+      }
     }
   }
 }
@@ -826,6 +1164,52 @@ function getTelegramWebhookSecret(botToken: string): string {
     .slice(0, 48);
 }
 
+async function forceCloseTelegramMessage(
+  cfg: { token: string },
+  chatId: string,
+  messageId: number,
+  currentText: string | undefined,
+  nextStatus: 'Выполнен' | 'Отменён',
+): Promise<void> {
+  const statusLine =
+    nextStatus === 'Выполнен'
+      ? '📌 Статус: 🏁 Выполнен (завершено принудительно)'
+      : '📌 Статус: ❌ Отменён (закрыто принудительно)';
+
+  try {
+    if (currentText && currentText.trim()) {
+      const updatedText = /^📌\s*Статус:.*$/m.test(currentText)
+        ? currentText.replace(/^📌\s*Статус:.*$/m, statusLine)
+        : `${currentText}\n\n${statusLine}`;
+      const resp = await fetch(`https://api.telegram.org/bot${cfg.token}/editMessageText`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          chat_id: chatId,
+          message_id: messageId,
+          text: updatedText,
+          reply_markup: { inline_keyboard: [] },
+        }),
+      });
+      if (resp.ok) return;
+    }
+
+    await fetch(`https://api.telegram.org/bot${cfg.token}/editMessageReplyMarkup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        chat_id: chatId,
+        message_id: messageId,
+        reply_markup: { inline_keyboard: [] },
+      }),
+    });
+  } catch (err) {
+    console.error('Telegram forceCloseTelegramMessage error:', err);
+  }
+}
+
 async function processTelegramCallbackQuery(
   cq: TelegramCallbackQuery,
   cfg: { token: string; chatIds: string[] },
@@ -843,7 +1227,42 @@ async function processTelegramCallbackQuery(
   const action = parts[1];
   const orderId = parts[2];
 
+  const db = loadStore();
+  const idx = db.orders.findIndex((o) => o.id === orderId);
+
   if (action === 'editprice') {
+    if (idx === -1 && cq.message?.message_id) {
+      await Promise.allSettled([
+        fetch(`https://api.telegram.org/bot${cfg.token}/answerCallbackQuery`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            callback_query_id: cq.id,
+            text: 'Заказ не найден в текущей базе — используйте «Принудительно завершить».',
+          }),
+        }),
+        fetch(`https://api.telegram.org/bot${cfg.token}/editMessageReplyMarkup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            chat_id: chatId,
+            message_id: cq.message.message_id,
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: '🏁 Принудительно завершить', callback_data: `ord:forcedone:${orderId}` },
+                  { text: '❌ Закрыть (Отменён)', callback_data: `ord:forcecancel:${orderId}` },
+                ],
+              ],
+            },
+          }),
+        }),
+      ]);
+      return;
+    }
+
     telegramPriceEditSessions.set(`${chatId}`, orderId);
     await Promise.allSettled([
       fetch(`https://api.telegram.org/bot${cfg.token}/answerCallbackQuery`, {
@@ -874,16 +1293,14 @@ async function processTelegramCallbackQuery(
       ? 'Принят'
       : action === 'delivery'
         ? 'В доставке'
-        : action === 'done'
+        : action === 'done' || action === 'forcedone'
           ? 'Выполнен'
-          : action === 'cancel'
+          : action === 'cancel' || action === 'forcecancel'
             ? 'Отменён'
             : null;
 
   if (!nextStatus) return;
 
-  const db = loadStore();
-  const idx = db.orders.findIndex((o) => o.id === orderId);
   let answerText = 'Заказ не найден';
   let updatedOrder: OrderRecord | null = null;
 
@@ -896,6 +1313,17 @@ async function processTelegramCallbackQuery(
       db.orders[idx].trackingFinished = true;
       db.orders[idx].trackingFinishedAt = nowIso;
     }
+    if (
+      cq.message?.message_id &&
+      !db.orders[idx].telegramMessages?.some(
+        (m) => m.chatId === chatId && m.messageId === cq.message?.message_id,
+      )
+    ) {
+      db.orders[idx].telegramMessages = [
+        ...(db.orders[idx].telegramMessages || []),
+        { chatId, messageId: cq.message.message_id },
+      ];
+    }
     saveStore(db);
     updatedOrder = db.orders[idx];
     answerText = `ПИКНИК: ${updatedOrder.orderNumber} — ${nextStatus}`;
@@ -903,6 +1331,71 @@ async function processTelegramCallbackQuery(
     if (prevStatus !== nextStatus) {
       void notifyCustomerOrderStatusChange(updatedOrder);
     }
+  } else if (cq.message?.message_id) {
+    // Order was not found in db.orders (e.g., older wiped record) -> always allow force completion/closing in Telegram
+    if (
+      action === 'done' ||
+      action === 'forcedone' ||
+      action === 'cancel' ||
+      action === 'forcecancel'
+    ) {
+      const closedStatus: 'Выполнен' | 'Отменён' =
+        nextStatus === 'Отменён' ? 'Отменён' : 'Выполнен';
+      answerText =
+        closedStatus === 'Выполнен'
+          ? '✅ Заказ принудительно завершён (Выполнен)'
+          : '✅ Заказ принудительно закрыт (Отменён)';
+      await Promise.allSettled([
+        fetch(`https://api.telegram.org/bot${cfg.token}/answerCallbackQuery`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            callback_query_id: cq.id,
+            text: answerText,
+          }),
+        }),
+        forceCloseTelegramMessage(
+          cfg,
+          chatId,
+          cq.message.message_id,
+          cq.message.text,
+          closedStatus,
+        ),
+      ]);
+      return;
+    }
+
+    answerText = 'Заказ отсутствует в текущей базе — нажмите «Принудительно завершить».';
+    await Promise.allSettled([
+      fetch(`https://api.telegram.org/bot${cfg.token}/answerCallbackQuery`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          callback_query_id: cq.id,
+          text: answerText,
+        }),
+      }),
+      fetch(`https://api.telegram.org/bot${cfg.token}/editMessageReplyMarkup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          chat_id: chatId,
+          message_id: cq.message.message_id,
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: '🏁 Принудительно завершить', callback_data: `ord:forcedone:${orderId}` },
+                { text: '❌ Закрыть (Отменён)', callback_data: `ord:forcecancel:${orderId}` },
+              ],
+            ],
+          },
+        }),
+      }),
+    ]);
+    return;
   }
 
   await Promise.allSettled([
@@ -1255,10 +1748,11 @@ function getMoscowDateTimeParts(date = new Date()): {
 
 function computeVisitAnalyticsSummary(
   db: StoreDatabase,
+  analyticsDb: AnalyticsDatabase,
   fromDate?: string,
   toDate?: string,
 ) {
-  const analytics = db.visitAnalytics || {};
+  const analytics = analyticsDb.visitAnalytics || {};
   const todayIso = getMoscowDateTimeParts().dateIso;
   const yesterdayDt = new Date(Date.now() - 24 * 60 * 60 * 1000);
   const yesterdayIso = getMoscowDateTimeParts(yesterdayDt).dateIso;
@@ -1315,7 +1809,7 @@ function computeVisitAnalyticsSummary(
   const yesterdayRec = analytics[yesterdayIso];
 
   // Behavior analytics from activityEvents & orders
-  const allEvents = Array.isArray(db.activityEvents) ? db.activityEvents : [];
+  const allEvents = Array.isArray(analyticsDb.activityEvents) ? analyticsDb.activityEvents : [];
   const periodEvents = allEvents.filter((ev) => {
     if (!ev || typeof ev.dateIso !== 'string') return false;
     if (fromDate && ev.dateIso < fromDate) return false;
@@ -1570,7 +2064,12 @@ function computeVisitAnalyticsSummary(
   };
 }
 
-function buildTelegramDailyReportText(db: StoreDatabase, targetDateIso: string, displayDate: string): string {
+function buildTelegramDailyReportText(
+  db: StoreDatabase,
+  analyticsDb: AnalyticsDatabase,
+  targetDateIso: string,
+  displayDate: string,
+): string {
   const todayOrders = db.orders.filter((order) => {
     const dt = new Date(order.createdAt);
     if (Number.isNaN(dt.getTime())) return false;
@@ -1589,7 +2088,7 @@ function buildTelegramDailyReportText(db: StoreDatabase, targetDateIso: string, 
   const totalValidSum = doneSum + activeSum;
   const validOrdersCount = doneOrders.length + activeOrders.length;
 
-  const dayVisits = db.visitAnalytics?.[targetDateIso];
+  const dayVisits = analyticsDb.visitAnalytics?.[targetDateIso];
   const uniqueVisitors = Array.isArray(dayVisits?.visitorIds) ? dayVisits.visitorIds.length : 0;
   const totalViews = Number(dayVisits?.views) || 0;
   const conversionStr =
@@ -1637,12 +2136,13 @@ async function sendTelegramDailyReport(options?: {
   }
 
   const db = loadStore();
+  const analyticsDb = loadAnalytics();
   if (options?.markAsSent !== false) {
     db.lastDailyReportDate = msk.dateIso;
     saveStore(db);
   }
 
-  const text = buildTelegramDailyReportText(db, msk.dateIso, msk.displayDate);
+  const text = buildTelegramDailyReportText(db, analyticsDb, msk.dateIso, msk.displayDate);
   const recipients = options?.targetChatId ? [options.targetChatId] : tg.chatIds;
   let sentCount = 0;
 
@@ -2104,15 +2604,15 @@ async function startServer() {
   });
 
   function appendActivityEvent(
-    db: StoreDatabase,
+    analyticsDb: AnalyticsDatabase,
     event: Omit<ActivityEventRecord, 'id' | 'ts' | 'dateIso' | 'hourMsk'>,
   ): void {
     const now = Date.now();
     const msk = getMoscowDateTimeParts(new Date(now));
-    if (!Array.isArray(db.activityEvents)) {
-      db.activityEvents = [];
+    if (!Array.isArray(analyticsDb.activityEvents)) {
+      analyticsDb.activityEvents = [];
     }
-    db.activityEvents.push({
+    analyticsDb.activityEvents.push({
       ...event,
       id: `ev_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
       ts: now,
@@ -2121,9 +2621,9 @@ async function startServer() {
     });
 
     const cutoffTs = now - 45 * 24 * 60 * 60 * 1000;
-    db.activityEvents = db.activityEvents.filter((item) => item && item.ts >= cutoffTs);
-    if (db.activityEvents.length > 2500) {
-      db.activityEvents = db.activityEvents.slice(db.activityEvents.length - 2500);
+    analyticsDb.activityEvents = analyticsDb.activityEvents.filter((item) => item && item.ts >= cutoffTs);
+    if (analyticsDb.activityEvents.length > 2500) {
+      analyticsDb.activityEvents = analyticsDb.activityEvents.slice(analyticsDb.activityEvents.length - 2500);
     }
   }
 
@@ -2163,13 +2663,13 @@ async function startServer() {
 
     const visitorKey = resolveAnalyticsVisitorKey(req, body?.visitorId);
 
-    const db = loadStore();
+    const analyticsDb = loadAnalytics();
     const todayIso = getMoscowDateTimeParts().dateIso;
-    if (!db.visitAnalytics) {
-      db.visitAnalytics = {};
+    if (!analyticsDb.visitAnalytics) {
+      analyticsDb.visitAnalytics = {};
     }
 
-    const current = db.visitAnalytics[todayIso] || {
+    const current = analyticsDb.visitAnalytics[todayIso] || {
       dateIso: todayIso,
       views: 0,
       visitorIds: [],
@@ -2191,15 +2691,15 @@ async function startServer() {
       current.platforms[platform] = (Number(current.platforms[platform]) || 0) + 1;
     }
 
-    db.visitAnalytics[todayIso] = current;
+    analyticsDb.visitAnalytics[todayIso] = current;
 
     // Record visit in activity timeline (deduplicate reloads within 10 minutes for same visitor)
     const tenMinutesAgo = Date.now() - 10 * 60 * 1000;
-    const recentVisitExists = (db.activityEvents || []).some(
+    const recentVisitExists = (analyticsDb.activityEvents || []).some(
       (ev) => ev.type === 'visit' && ev.visitorId === visitorKey && ev.ts >= tenMinutesAgo,
     );
     if (!recentVisitExists) {
-      appendActivityEvent(db, {
+      appendActivityEvent(analyticsDb, {
         visitorId: visitorKey,
         platform,
         type: 'visit',
@@ -2207,14 +2707,14 @@ async function startServer() {
     }
 
     // Keep last 365 days
-    const keys = Object.keys(db.visitAnalytics).sort();
+    const keys = Object.keys(analyticsDb.visitAnalytics).sort();
     if (keys.length > 365) {
       for (const oldKey of keys.slice(0, keys.length - 365)) {
-        delete db.visitAnalytics[oldKey];
+        delete analyticsDb.visitAnalytics[oldKey];
       }
     }
 
-    saveStore(db);
+    saveAnalytics(analyticsDb);
     res.json({ ok: true });
   });
 
@@ -2267,8 +2767,8 @@ async function startServer() {
     };
 
     const visitorKey = resolveAnalyticsVisitorKey(req, body?.visitorId);
-    const db = loadStore();
-    appendActivityEvent(db, {
+    const analyticsDb = loadAnalytics();
+    appendActivityEvent(analyticsDb, {
       visitorId: visitorKey,
       platform,
       type: evType,
@@ -2286,19 +2786,20 @@ async function startServer() {
         : {}),
     });
 
-    saveStore(db);
+    saveAnalytics(analyticsDb);
     res.json({ ok: true });
   });
 
   app.get('/api/admin/analytics', requireAdmin, (req, res) => {
     const db = loadStore();
+    const analyticsDb = loadAnalytics();
     const from = typeof req.query.from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.from)
       ? req.query.from
       : undefined;
     const to = typeof req.query.to === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.to)
       ? req.query.to
       : undefined;
-    res.json(computeVisitAnalyticsSummary(db, from, to));
+    res.json(computeVisitAnalyticsSummary(db, analyticsDb, from, to));
   });
 
   // Orders API: full list requires Admin auth; buyers use /api/orders/my with per-order viewToken
@@ -2351,6 +2852,95 @@ async function startServer() {
     res.json(matched);
   });
 
+  // Server-side customer profile & saved addresses endpoints
+  app.get('/api/customer/profile', (req, res) => {
+    const cookies = parseCookies(req);
+    let cookieClientId = verifySignedClientCookieValue(cookies[CUSTOMER_COOKIE_NAME]);
+    if (!cookieClientId) {
+      cookieClientId = `c_${crypto.randomBytes(12).toString('hex')}`;
+      setCustomerClientCookie(req, res, cookieClientId);
+    }
+
+    const { lookupKeys } = resolveCustomerLookupKeys({
+      platform: req.query.platform,
+      miniAppUserId: req.query.userId,
+      visitorId: req.query.visitorId || req.headers['x-piknik-visitor-id'],
+      cookieClientId,
+    });
+
+    const cdb = loadCustomersDb();
+    let merged: CustomerProfileRecord | null = null;
+    for (const key of lookupKeys) {
+      const rec = cdb.profiles[key];
+      if (!rec) continue;
+      if (!merged) {
+        merged = { ...rec, savedAddresses: [...(rec.savedAddresses || [])] };
+      } else {
+        merged.customerName = merged.customerName || rec.customerName;
+        merged.phone = merged.phone || rec.phone;
+        merged.address = merged.address || rec.address;
+        merged.apartment = merged.apartment || rec.apartment;
+        merged.savedAddresses = mergeServerSavedAddresses(
+          merged.savedAddresses,
+          rec.savedAddresses || [],
+        );
+      }
+    }
+
+    res.json({
+      customerName: merged?.customerName || '',
+      phone: merged?.phone || '+7',
+      address: merged?.address || '',
+      apartment: merged?.apartment || '',
+      savedAddresses: merged?.savedAddresses || [],
+    });
+  });
+
+  app.put('/api/customer/profile', (req, res) => {
+    const cookies = parseCookies(req);
+    let cookieClientId = verifySignedClientCookieValue(cookies[CUSTOMER_COOKIE_NAME]);
+    if (!cookieClientId) {
+      cookieClientId = `c_${crypto.randomBytes(12).toString('hex')}`;
+      setCustomerClientCookie(req, res, cookieClientId);
+    }
+
+    const body = (req.body || {}) as {
+      platform?: string;
+      userId?: string;
+      visitorId?: string;
+      customerName?: string;
+      phone?: string;
+      address?: string;
+      apartment?: string;
+      savedAddresses?: SavedAddressRecord[];
+      replaceAddresses?: boolean;
+    };
+
+    const { lookupKeys } = resolveCustomerLookupKeys({
+      platform: body.platform,
+      miniAppUserId: body.userId,
+      visitorId: body.visitorId || req.headers['x-piknik-visitor-id'],
+      cookieClientId,
+    });
+
+    const updated = upsertCustomerProfileRecord(lookupKeys, {
+      customerName: body.customerName,
+      phone: body.phone,
+      address: body.address,
+      apartment: body.apartment,
+      savedAddresses: body.savedAddresses,
+      replaceAddresses: body.replaceAddresses === true,
+    });
+
+    res.json({
+      customerName: updated?.customerName || '',
+      phone: updated?.phone || '+7',
+      address: updated?.address || '',
+      apartment: updated?.apartment || '',
+      savedAddresses: updated?.savedAddresses || [],
+    });
+  });
+
   app.post('/api/orders/finish-tracking', async (req, res) => {
     const db = loadStore();
     const { id, viewToken } = req.body as { id?: string; viewToken?: string };
@@ -2368,6 +2958,7 @@ async function startServer() {
     if (db.orders[idx].status !== 'Отменён') {
       db.orders[idx].status = 'Выполнен';
       db.orders[idx].statusUpdatedAt = nowIso;
+      db.orders[idx].completedByCustomer = true;
     }
     db.orders[idx].trackingFinished = true;
     db.orders[idx].trackingFinishedAt = nowIso;
@@ -2382,7 +2973,7 @@ async function startServer() {
 
   app.post('/api/orders', (req, res) => {
     const db = loadStore();
-    const body = req.body as Partial<OrderRecord>;
+    const body = req.body as Partial<OrderRecord> & { visitorId?: string };
 
     if (!body.customerName || !body.phone || !Array.isArray(body.items) || body.items.length === 0) {
       res.status(400).json({ error: 'Заполните имя, телефон и выберите товары' });
@@ -2559,6 +3150,44 @@ async function startServer() {
     db.orders.unshift(newOrder);
     saveStore(db);
     broadcastOrderUpdate(newOrder.id);
+
+    // Also persist customer profile and delivery address on the server
+    try {
+      const cookies = parseCookies(req);
+      let cookieClientId = verifySignedClientCookieValue(cookies[CUSTOMER_COOKIE_NAME]);
+      if (!cookieClientId) {
+        cookieClientId = `c_${crypto.randomBytes(12).toString('hex')}`;
+        setCustomerClientCookie(req, res, cookieClientId);
+      }
+      const miniId =
+        newOrder.sourcePlatform === 'telegram'
+          ? newOrder.customerTelegramChatId
+          : newOrder.sourcePlatform === 'max'
+            ? newOrder.customerMaxChatId
+            : undefined;
+      const { lookupKeys } = resolveCustomerLookupKeys({
+        platform: newOrder.sourcePlatform,
+        miniAppUserId: miniId,
+        visitorId: body.visitorId || req.headers['x-piknik-visitor-id'],
+        cookieClientId,
+      });
+      upsertCustomerProfileRecord(lookupKeys, {
+        customerName: newOrder.customerName,
+        phone: newOrder.phone,
+        ...(deliveryType === 'delivery'
+          ? {
+              address: newOrder.address,
+              apartment: newOrder.apartment || '',
+              upsertAddress: {
+                address: newOrder.address,
+                apartment: newOrder.apartment || '',
+              },
+            }
+          : {}),
+      });
+    } catch {
+      // Non-fatal customer profile save error
+    }
 
     // Fire Telegram Bot notification asynchronously without delaying order confirmation
     void notifyNewOrder(newOrder);

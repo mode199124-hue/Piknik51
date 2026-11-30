@@ -150,6 +150,7 @@ export interface Order {
   status: OrderStatus;
   trackingFinished?: boolean;
   trackingFinishedAt?: string;
+  completedByCustomer?: boolean;
   viewToken?: string;
   sourcePlatform?: 'telegram' | 'max' | 'web';
   customerTelegramChatId?: string;
@@ -643,6 +644,44 @@ export function upsertSavedAddress(input: {
   return next;
 }
 
+export function saveSavedAddressesList(list: SavedAddress[]): SavedAddress[] {
+  const deduped = mergeSavedAddresses(list, []);
+  try {
+    localStorage.setItem(SAVED_ADDRESSES_KEY, JSON.stringify(deduped));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return deduped;
+}
+
+export function mergeSavedAddresses(
+  primary: SavedAddress[],
+  secondary: SavedAddress[],
+): SavedAddress[] {
+  const seen = new Set<string>();
+  const out: SavedAddress[] = [];
+  for (const item of [...primary, ...secondary]) {
+    if (!item || typeof item.address !== 'string') continue;
+    const addr = item.address.trim();
+    if (!addr || isPickupStoreAddress(addr)) continue;
+    const apt = (item.apartment || '').trim();
+    const key = `${normalizeAddrPart(addr)}|${normalizeAddrPart(apt)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      id: item.id || `addr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      address: addr,
+      ...(apt ? { apartment: apt } : {}),
+      ...(item.label ? { label: item.label.trim() } : {}),
+      ...(typeof item.lat === 'number' && typeof item.lng === 'number'
+        ? { lat: item.lat, lng: item.lng }
+        : {}),
+    });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
 export function removeSavedAddress(id: string): SavedAddress[] {
   const next = loadSavedAddresses().filter((item) => item.id !== id);
   try {
@@ -652,4 +691,68 @@ export function removeSavedAddress(id: string): SavedAddress[] {
   }
   return next;
 }
+
+export interface ServerCustomerProfile {
+  customerName: string;
+  phone: string;
+  address: string;
+  apartment: string;
+  savedAddresses: SavedAddress[];
+}
+
+export async function fetchServerCustomerProfile(identity: {
+  visitorId?: string;
+  platform?: string;
+  userId?: string;
+}): Promise<ServerCustomerProfile | null> {
+  try {
+    const params = new URLSearchParams();
+    if (identity.visitorId) params.set('visitorId', identity.visitorId);
+    if (identity.platform) params.set('platform', identity.platform);
+    if (identity.userId) params.set('userId', identity.userId);
+    const res = await fetch(`/api/customer/profile?${params.toString()}`, {
+      credentials: 'include',
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ServerCustomerProfile;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveServerCustomerProfile(
+  identity: {
+    visitorId?: string;
+    platform?: string;
+    userId?: string;
+  },
+  data: {
+    customerName?: string;
+    phone?: string;
+    address?: string;
+    apartment?: string;
+    savedAddresses?: SavedAddress[];
+    replaceAddresses?: boolean;
+  },
+): Promise<ServerCustomerProfile | null> {
+  try {
+    const res = await fetch('/api/customer/profile', {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(identity.visitorId ? { visitorId: identity.visitorId } : {}),
+        ...(identity.platform ? { platform: identity.platform } : {}),
+        ...(identity.userId ? { userId: identity.userId } : {}),
+        ...data,
+      }),
+      keepalive: true,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ServerCustomerProfile;
+  } catch {
+    return null;
+  }
+}
+
 
