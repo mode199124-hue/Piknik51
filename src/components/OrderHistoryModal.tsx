@@ -8,8 +8,10 @@ interface OrderHistoryModalProps {
   onClose: () => void;
   orders: Order[];
   finishingOrderId: string | null;
+  cancellingOrderId?: string | null;
   onRepeatOrder: (order: Order) => void;
   onFinishTracking: (orderId: string) => void;
+  onCancelOrder?: (orderId: string) => void;
   onRefresh: () => void;
 }
 
@@ -18,8 +20,10 @@ export function OrderHistoryModal({
   onClose,
   orders,
   finishingOrderId,
+  cancellingOrderId = null,
   onRepeatOrder,
   onFinishTracking,
+  onCancelOrder,
   onRefresh,
 }: OrderHistoryModalProps) {
   useEffect(() => {
@@ -102,7 +106,9 @@ export function OrderHistoryModal({
                     order={order}
                     compact
                     finishing={finishingOrderId === order.id}
+                    cancelling={cancellingOrderId === order.id}
                     onFinishTracking={onFinishTracking}
+                    onCancelOrder={onCancelOrder}
                     onRefresh={onRefresh}
                   />
 

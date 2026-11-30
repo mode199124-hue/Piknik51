@@ -86,6 +86,7 @@ export type OrderStatus =
   | 'В доставке'
   | 'Доставляется'
   | 'Выполнен'
+  | 'Завершён'
   | 'Отменён';
 
 export interface TelegramMessageRef {
@@ -120,6 +121,7 @@ export interface OrderRecord {
   trackingFinished?: boolean;
   trackingFinishedAt?: string;
   completedByCustomer?: boolean;
+  cancelledByCustomer?: boolean;
   viewToken?: string;
   telegramMessages?: TelegramMessageRef[];
   sourcePlatform?: 'telegram' | 'max' | 'web';
@@ -790,6 +792,8 @@ function getStatusBadge(status: OrderStatus): string {
       return '🚚 В доставке';
     case 'Выполнен':
       return '🏁 Выполнен';
+    case 'Завершён':
+      return '✅ Завершён';
     case 'Отменён':
       return '❌ Отменён';
     default:
@@ -810,10 +814,12 @@ function buildTelegramOrderText(order: OrderRecord): string {
     })
     .join('\n');
 
-  const statusLabel =
-    order.status === 'Выполнен' && order.completedByCustomer
-      ? '🏁 Выполнен (завершён клиентом)'
-      : getStatusBadge(order.status);
+  let statusLabel = getStatusBadge(order.status);
+  if ((order.status === 'Выполнен' || order.status === 'Завершён') && order.completedByCustomer) {
+    statusLabel = `${getStatusBadge(order.status)} (завершён клиентом)`;
+  } else if (order.status === 'Отменён' && order.cancelledByCustomer) {
+    statusLabel = '❌ Отменён клиентом';
+  }
 
   return [
     `🏷 <b>ПИКНИК · Заказ ${escapeHtml(order.orderNumber)}</b>`,
@@ -839,7 +845,7 @@ function buildTelegramOrderText(order: OrderRecord): string {
 }
 
 function buildTelegramOrderKeyboard(order: OrderRecord) {
-  if (order.status === 'Выполнен' || order.status === 'Отменён') {
+  if (order.status === 'Выполнен' || order.status === 'Завершён' || order.status === 'Отменён') {
     return { inline_keyboard: [] as Array<Array<{ text: string; callback_data: string }>> };
   }
 
@@ -929,7 +935,11 @@ async function sendTelegramOrderNotification(orderId: string): Promise<void> {
     if (idx !== -1) {
       latestDb.orders[idx].telegramMessages = sentRefs;
       saveStore(latestDb);
-      if (latestDb.orders[idx].status !== order.status || latestDb.orders[idx].completedByCustomer) {
+      if (
+        latestDb.orders[idx].status !== order.status ||
+        latestDb.orders[idx].completedByCustomer ||
+        latestDb.orders[idx].cancelledByCustomer
+      ) {
         await syncTelegramOrderMessages(latestDb.orders[idx]);
       }
     }
@@ -1077,9 +1087,15 @@ async function notifyCustomerOrderStatusChange(order: OrderRecord): Promise<void
       title = `🏁 <b>Заказ ${escapeHtml(order.orderNumber)} выполнен!</b>`;
       hint = `Спасибо за покупку в магазине «ПИКНИК»! Приятного аппетита и отличного дня!`;
       break;
+    case 'Завершён':
+      title = `✅ <b>Заказ ${escapeHtml(order.orderNumber)} завершён!</b>`;
+      hint = `Спасибо за покупку в магазине «ПИКНИК»! Будем рады новым заказам.`;
+      break;
     case 'Отменён':
       title = `❌ <b>Заказ ${escapeHtml(order.orderNumber)} отменён.</b>`;
-      hint = `Если у вас возникли вопросы, свяжитесь с магазином: +7 (911) 063-47-85`;
+      hint = order.cancelledByCustomer
+        ? `Вы отменили заказ на сайте. Если потребуется помощь, позвоните: +7 (911) 063-47-85`
+        : `Если у вас возникли вопросы, свяжитесь с магазином: +7 (911) 063-47-85`;
       break;
     default:
       title = `ℹ️ <b>Статус заказа ${escapeHtml(order.orderNumber)}: ${escapeHtml(order.status)}</b>`;
@@ -1102,6 +1118,44 @@ async function notifyCustomerOrderStatusChange(order: OrderRecord): Promise<void
   if (maxChatId) {
     await sendMaxCustomerNotification(maxChatId, messageText.replace(/<[^>]+>/g, ''));
   }
+}
+
+async function sendTelegramCustomerCancellationAlert(order: OrderRecord): Promise<void> {
+  const tg = getTelegramConfig();
+  if (!tg) return;
+
+  const deliveryLabel = order.deliveryType === 'pickup' ? 'Самовывоз' : 'Доставка по городу';
+  const alertText = [
+    `🚨 <b>КЛИЕНТ ОТМЕНИЛ ЗАКАЗ ${escapeHtml(order.orderNumber)}</b>`,
+    '',
+    `👤 <b>Клиент:</b> ${escapeHtml(order.customerName)}`,
+    `📞 <b>Телефон:</b> ${escapeHtml(order.phone)}`,
+    `🚚 <b>Способ:</b> ${deliveryLabel}`,
+    `📍 <b>Адрес:</b> ${escapeHtml(order.address)}${order.apartment ? `, ${escapeHtml(order.apartment)}` : ''}`,
+    `📅 <b>Дата и время:</b> ${escapeHtml(order.deliveryDate)} · ${escapeHtml(order.deliverySlot)}`,
+    `💰 <b>Сумма заказа:</b> ${escapeHtml(formatMoney(order.total))}`,
+    '',
+    `⚠️ Покупатель нажал кнопку «Отменить заказ» на сайте.`,
+  ].join('\n');
+
+  await Promise.all(
+    tg.chatIds.map(async (chatId) => {
+      try {
+        await fetch(`https://api.telegram.org/bot${tg.token}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: alertText,
+            parse_mode: 'HTML',
+          }),
+        });
+      } catch (err) {
+        console.error(`Telegram customer cancellation alert error for chat ${chatId}:`, err);
+      }
+    }),
+  );
 }
 
 async function notifyCustomerPriceChange(order: OrderRecord, oldTotal: number): Promise<void> {
@@ -2076,10 +2130,10 @@ function buildTelegramDailyReportText(
     return getMoscowDateTimeParts(dt).dateIso === targetDateIso;
   });
 
-  const doneOrders = todayOrders.filter((o) => o.status === 'Выполнен');
+  const doneOrders = todayOrders.filter((o) => o.status === 'Выполнен' || o.status === 'Завершён');
   const cancelledOrders = todayOrders.filter((o) => o.status === 'Отменён');
   const activeOrders = todayOrders.filter(
-    (o) => o.status !== 'Выполнен' && o.status !== 'Отменён',
+    (o) => o.status !== 'Выполнен' && o.status !== 'Завершён' && o.status !== 'Отменён',
   );
 
   const doneSum = doneOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
@@ -2956,7 +3010,9 @@ async function startServer() {
     const nowIso = new Date().toISOString();
     const prevStatus = db.orders[idx].status;
     if (db.orders[idx].status !== 'Отменён') {
-      db.orders[idx].status = 'Выполнен';
+      if (db.orders[idx].status !== 'Выполнен') {
+        db.orders[idx].status = 'Завершён';
+      }
       db.orders[idx].statusUpdatedAt = nowIso;
       db.orders[idx].completedByCustomer = true;
     }
@@ -2965,9 +3021,54 @@ async function startServer() {
     saveStore(db);
     broadcastOrderUpdate(db.orders[idx].id);
     await syncTelegramOrderMessages(db.orders[idx]);
-    if (prevStatus !== 'Выполнен' && db.orders[idx].status === 'Выполнен') {
+    if (
+      prevStatus !== db.orders[idx].status &&
+      (db.orders[idx].status === 'Выполнен' || db.orders[idx].status === 'Завершён')
+    ) {
       void notifyCustomerOrderStatusChange(db.orders[idx]);
     }
+    res.json({ ok: true, order: sanitizePublicOrder(db.orders[idx]) });
+  });
+
+  app.post('/api/orders/cancel', async (req, res) => {
+    const db = loadStore();
+    const { id, viewToken } = req.body as { id?: string; viewToken?: string };
+    if (typeof id !== 'string' || typeof viewToken !== 'string' || !id || !viewToken) {
+      res.status(400).json({ error: 'Некорректные данные заказа' });
+      return;
+    }
+    const idx = db.orders.findIndex((o) => o.id === id);
+    if (idx === -1 || !db.orders[idx].viewToken || !safeEqualString(viewToken, db.orders[idx].viewToken!)) {
+      res.status(403).json({ error: 'Нет доступа к управлению этим заказом' });
+      return;
+    }
+
+    const currentStatus = db.orders[idx].status;
+    if (currentStatus === 'Выполнен' || currentStatus === 'Завершён') {
+      res.status(400).json({ error: 'Заказ уже завершён и не может быть отменён' });
+      return;
+    }
+    if (currentStatus === 'Отменён') {
+      res.json({ ok: true, order: sanitizePublicOrder(db.orders[idx]) });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    db.orders[idx].status = 'Отменён';
+    db.orders[idx].statusUpdatedAt = nowIso;
+    db.orders[idx].cancelledByCustomer = true;
+    db.orders[idx].trackingFinished = true;
+    db.orders[idx].trackingFinishedAt = nowIso;
+    saveStore(db);
+    broadcastOrderUpdate(db.orders[idx].id);
+
+    // Send a SEPARATE Telegram message alerting admins, and also update the original order card
+    await Promise.allSettled([
+      sendTelegramCustomerCancellationAlert(db.orders[idx]),
+      syncTelegramOrderMessages(db.orders[idx]),
+    ]);
+    void notifyCustomerOrderStatusChange(db.orders[idx]);
+
     res.json({ ok: true, order: sanitizePublicOrder(db.orders[idx]) });
   });
 
@@ -3209,6 +3310,7 @@ async function startServer() {
       'В доставке',
       'Доставляется',
       'Выполнен',
+      'Завершён',
       'Отменён',
     ];
     const { status, total } = req.body as { status?: OrderStatus; total?: number };
@@ -3219,7 +3321,7 @@ async function startServer() {
     if (status && ALLOWED_STATUSES.includes(status)) {
       db.orders[idx].status = status;
       db.orders[idx].statusUpdatedAt = nowIso;
-      if (status === 'Выполнен') {
+      if (status === 'Выполнен' || status === 'Завершён') {
         db.orders[idx].trackingFinished = true;
         db.orders[idx].trackingFinishedAt = nowIso;
       }

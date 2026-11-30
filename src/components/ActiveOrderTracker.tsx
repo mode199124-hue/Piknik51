@@ -6,7 +6,9 @@ import { OrderTrackerTimeline } from './OrderTrackerTimeline';
 interface ActiveOrderTrackerProps {
   orders: Order[];
   finishingOrderId: string | null;
+  cancellingOrderId?: string | null;
   onFinishTracking: (orderId: string) => void;
+  onCancelOrder?: (orderId: string) => void;
   onRefresh: () => void;
   onOpenHistory: () => void;
 }
@@ -14,7 +16,9 @@ interface ActiveOrderTrackerProps {
 export function ActiveOrderTracker({
   orders,
   finishingOrderId,
+  cancellingOrderId = null,
   onFinishTracking,
+  onCancelOrder,
   onRefresh,
   onOpenHistory,
 }: ActiveOrderTrackerProps) {
@@ -25,6 +29,7 @@ export function ActiveOrderTracker({
 
   const primaryOrder = activeOrders[0];
   const isPrimaryCancelled = primaryOrder.status === 'Отменён';
+  const isPrimaryDone = primaryOrder.status === 'Выполнен' || primaryOrder.status === 'Завершён';
 
   return (
     <div className="fixed bottom-4 right-4 left-4 sm:left-auto sm:w-[370px] z-40">
@@ -40,7 +45,7 @@ export function ActiveOrderTracker({
         >
           <div className="flex items-center gap-3 min-w-0">
             <span className="relative flex h-3 w-3 shrink-0">
-              {!isPrimaryCancelled && primaryOrder.status !== 'Выполнен' && (
+              {!isPrimaryCancelled && !isPrimaryDone && (
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#FACC15] opacity-75" />
               )}
               <span
@@ -121,7 +126,9 @@ export function ActiveOrderTracker({
                   order={order}
                   compact
                   finishing={finishingOrderId === order.id}
+                  cancelling={cancellingOrderId === order.id}
                   onFinishTracking={onFinishTracking}
+                  onCancelOrder={onCancelOrder}
                   onRefresh={onRefresh}
                 />
               </div>

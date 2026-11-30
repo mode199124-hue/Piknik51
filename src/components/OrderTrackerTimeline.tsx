@@ -1,11 +1,14 @@
+import { useState } from 'react';
 import { Check, CheckCircle2, Clock, Package, RefreshCw, Truck, XCircle } from 'lucide-react';
 import { Order, OrderStatus } from '../types/store';
 
 interface OrderTrackerTimelineProps {
   order: Order;
   onFinishTracking?: (orderId: string) => void;
+  onCancelOrder?: (orderId: string) => void;
   onRefresh?: () => void;
   finishing?: boolean;
+  cancelling?: boolean;
   compact?: boolean;
 }
 
@@ -20,6 +23,7 @@ function getStepIndex(status: OrderStatus): number {
     case 'Доставляется':
       return 2;
     case 'Выполнен':
+    case 'Завершён':
       return 3;
     case 'Отменён':
       return -1;
@@ -42,8 +46,10 @@ export function getOrderStatusHint(order: Order): string {
         : 'Курьер уже в пути по вашему адресу.';
     case 'Выполнен':
       return 'Заказ выполнен. Спасибо, что выбираете «ПИКНИК»!';
+    case 'Завершён':
+      return 'Заказ завершён. Спасибо, что выбираете «ПИКНИК»!';
     case 'Отменён':
-      return 'Заказ отменён.';
+      return order.cancelledByCustomer ? 'Заказ отменён вами.' : 'Заказ отменён.';
     default:
       return '';
   }
@@ -52,12 +58,20 @@ export function getOrderStatusHint(order: Order): string {
 export function OrderTrackerTimeline({
   order,
   onFinishTracking,
+  onCancelOrder,
   onRefresh,
   finishing = false,
+  cancelling = false,
   compact = false,
 }: OrderTrackerTimelineProps) {
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
+
   const stepIndex = getStepIndex(order.status);
   const isCancelled = order.status === 'Отменён';
+  const isCompleted = order.status === 'Выполнен' || order.status === 'Завершён';
+  const canCustomerCancel = Boolean(
+    onCancelOrder && !order.trackingFinished && !isCancelled && !isCompleted,
+  );
 
   const steps = [
     { label: 'Оформлен', icon: Clock },
@@ -66,7 +80,7 @@ export function OrderTrackerTimeline({
       label: order.deliveryType === 'pickup' ? 'Готов' : 'В доставке',
       icon: Truck,
     },
-    { label: 'Выполнен', icon: CheckCircle2 },
+    { label: order.status === 'Завершён' ? 'Завершён' : 'Выполнен', icon: CheckCircle2 },
   ];
 
   const updatedLabel = order.statusUpdatedAt
@@ -84,14 +98,17 @@ export function OrderTrackerTimeline({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          {!order.trackingFinished && !isCancelled && order.status !== 'Выполнен' && (
+          {!order.trackingFinished && !isCancelled && !isCompleted && (
             <span className="relative flex h-2.5 w-2.5">
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#FACC15] opacity-75" />
               <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#FACC15]" />
             </span>
           )}
           <span className="text-xs font-semibold text-white">
-            Статус: <span className="text-[#FACC15]">{order.status}</span>
+            Статус:{' '}
+            <span className={isCancelled ? 'text-red-400' : 'text-[#FACC15]'}>
+              {order.status}
+            </span>
           </span>
         </div>
 
@@ -160,24 +177,71 @@ export function OrderTrackerTimeline({
         </>
       )}
 
-      {onFinishTracking && !order.trackingFinished && (
-        <button
-          type="button"
-          disabled={finishing}
-          onClick={() => onFinishTracking(order.id)}
-          className={`w-full h-9 px-3 rounded-lg border text-xs font-semibold disabled:opacity-50 transition-colors cursor-pointer ${
-            isCancelled
-              ? 'border-red-500/40 bg-red-500/15 text-red-300 hover:bg-red-500 hover:text-white hover:border-red-500'
-              : 'border-white/15 bg-[#171918] text-white/85 hover:text-[#0C0D0D] hover:bg-[#FACC15] hover:border-[#FACC15]'
-          }`}
-        >
-          {finishing ? 'Завершение...' : isCancelled ? 'Понятно' : 'Завершить отслеживание'}
-        </button>
+      {confirmingCancel && canCustomerCancel && (
+        <div className="rounded-lg border border-red-500/35 bg-red-500/10 p-3 space-y-2.5">
+          <p className="text-xs font-medium text-red-200">
+            Вы уверены, что хотите отменить заказ {order.orderNumber}? Магазин сразу получит уведомление.
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              disabled={cancelling}
+              onClick={() => {
+                setConfirmingCancel(false);
+                onCancelOrder?.(order.id);
+              }}
+              className="h-9 px-3 rounded-lg bg-red-500 text-white text-xs font-semibold hover:bg-red-600 disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {cancelling ? 'Отмена...' : 'Да, отменить'}
+            </button>
+            <button
+              type="button"
+              disabled={cancelling}
+              onClick={() => setConfirmingCancel(false)}
+              className="h-9 px-3 rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white/80 hover:text-white hover:border-white/30 transition-colors cursor-pointer"
+            >
+              Оставить заказ
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!confirmingCancel && (onFinishTracking || canCustomerCancel) && !order.trackingFinished && (
+        <div className={`grid gap-2 ${onFinishTracking && canCustomerCancel ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
+          {onFinishTracking && (
+            <button
+              type="button"
+              disabled={finishing || cancelling}
+              onClick={() => onFinishTracking(order.id)}
+              className={`w-full h-9 px-3 rounded-lg border text-xs font-semibold disabled:opacity-50 transition-colors cursor-pointer ${
+                isCancelled
+                  ? 'border-red-500/40 bg-red-500/15 text-red-300 hover:bg-red-500 hover:text-white hover:border-red-500'
+                  : 'border-white/15 bg-[#171918] text-white/85 hover:text-[#0C0D0D] hover:bg-[#FACC15] hover:border-[#FACC15]'
+              }`}
+            >
+              {finishing ? 'Завершение...' : isCancelled ? 'Понятно' : 'Завершить отслеживание'}
+            </button>
+          )}
+          {canCustomerCancel && (
+            <button
+              type="button"
+              disabled={finishing || cancelling}
+              onClick={() => setConfirmingCancel(true)}
+              className="w-full h-9 px-3 rounded-lg border border-red-500/35 bg-red-500/10 text-xs font-semibold text-red-300 hover:bg-red-500 hover:text-white hover:border-red-500 disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {cancelling ? 'Отмена...' : 'Отменить заказ'}
+            </button>
+          )}
+        </div>
       )}
 
       {order.trackingFinished && (
         <div className="text-[11px] text-white/55 text-center py-1 border-t border-white/10">
-          {isCancelled ? 'Заказ отменён' : 'Отслеживание завершено клиентом'}
+          {order.cancelledByCustomer
+            ? 'Заказ отменён клиентом'
+            : isCancelled
+              ? 'Заказ отменён'
+              : 'Заказ завершён клиентом'}
         </div>
       )}
     </div>

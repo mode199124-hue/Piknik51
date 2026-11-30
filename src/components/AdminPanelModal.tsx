@@ -91,6 +91,7 @@ const ORDER_STATUSES: Order['status'][] = [
   'В доставке',
   'Доставляется',
   'Выполнен',
+  'Завершён',
   'Отменён',
 ];
 
@@ -244,7 +245,9 @@ export function AdminPanelModal({
     const totalCount = statsFilteredOrders.length;
     const cancelledOrders = statsFilteredOrders.filter((o) => o.status === 'Отменён');
     const validOrders = statsFilteredOrders.filter((o) => o.status !== 'Отменён');
-    const doneCount = statsFilteredOrders.filter((o) => o.status === 'Выполнен').length;
+    const doneCount = statsFilteredOrders.filter(
+      (o) => o.status === 'Выполнен' || o.status === 'Завершён',
+    ).length;
     const activeCount = validOrders.length - doneCount;
     const totalRevenue = validOrders.reduce((sum, o) => sum + o.total, 0);
     const averageCheck =
@@ -1752,6 +1755,11 @@ export function AdminPanelModal({
                                   Завершён клиентом
                                 </span>
                               )}
+                              {order.cancelledByCustomer && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded bg-red-500/15 border border-red-500/35 text-[11px] font-medium text-red-300">
+                                  Отменён клиентом
+                                </span>
+                              )}
                             </div>
 
                             <div className="flex items-center gap-2">
@@ -2155,6 +2163,11 @@ export function AdminPanelModal({
                               {order.completedByCustomer && (
                                 <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-medium text-emerald-300">
                                   Завершён клиентом
+                                </span>
+                              )}
+                              {order.cancelledByCustomer && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded bg-red-500/15 border border-red-500/35 text-[11px] font-medium text-red-300">
+                                  Отменён клиентом
                                 </span>
                               )}
                             </div>

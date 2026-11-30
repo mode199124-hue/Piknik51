@@ -122,6 +122,7 @@ export type OrderStatus =
   | 'В доставке'
   | 'Доставляется'
   | 'Выполнен'
+  | 'Завершён'
   | 'Отменён';
 
 export interface Order {
@@ -151,6 +152,7 @@ export interface Order {
   trackingFinished?: boolean;
   trackingFinishedAt?: string;
   completedByCustomer?: boolean;
+  cancelledByCustomer?: boolean;
   viewToken?: string;
   sourcePlatform?: 'telegram' | 'max' | 'web';
   customerTelegramChatId?: string;

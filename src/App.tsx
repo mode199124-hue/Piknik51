@@ -86,6 +86,7 @@ export default function App() {
   const [isPrivacyOpen, setIsPrivacyOpen] = useState(false);
   const [isPwaOpen, setIsPwaOpen] = useState(false);
   const [finishingOrderId, setFinishingOrderId] = useState<string | null>(null);
+  const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
 
   const hasOpenOverlay = Boolean(
@@ -545,6 +546,31 @@ export default function App() {
     }
   };
 
+  const handleCancelOrder = async (orderId: string) => {
+    const ref = myOrderRefs.find((r) => r.id === orderId);
+    if (!ref) return;
+    setCancellingOrderId(orderId);
+    try {
+      const res = await fetch('/api/orders/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: ref.id, viewToken: ref.viewToken }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { order?: Order };
+        if (data.order) {
+          setMyOrders((prev) => prev.map((o) => (o.id === orderId ? data.order! : o)));
+          return;
+        }
+      }
+      await refreshMyOrders();
+    } catch {
+      // Keep existing state on network error
+    } finally {
+      setCancellingOrderId(null);
+    }
+  };
+
   const handleRepeatOrder = (order: Order) => {
     const restored: CartItem[] = [];
     for (const orderItem of order.items) {
@@ -701,6 +727,7 @@ export default function App() {
         items={cartItems}
         liveOrders={myOrders}
         finishingOrderId={finishingOrderId}
+        cancellingOrderId={cancellingOrderId}
         defaultCustomerName={miniAppUserName}
         miniAppPlatform={miniAppPlatform}
         miniAppUserId={miniAppUserId}
@@ -711,6 +738,7 @@ export default function App() {
         onOrderCreated={handleOrderCreated}
         onRepeatOrder={handleRepeatOrder}
         onFinishTracking={handleFinishTracking}
+        onCancelOrder={handleCancelOrder}
         onRefreshOrders={() => {
           void refreshMyOrders();
         }}
@@ -729,8 +757,10 @@ export default function App() {
         onClose={() => setIsHistoryOpen(false)}
         orders={myOrders}
         finishingOrderId={finishingOrderId}
+        cancellingOrderId={cancellingOrderId}
         onRepeatOrder={handleRepeatOrder}
         onFinishTracking={handleFinishTracking}
+        onCancelOrder={handleCancelOrder}
         onRefresh={() => {
           void refreshMyOrders();
         }}
@@ -768,7 +798,9 @@ export default function App() {
         <ActiveOrderTracker
           orders={myOrders}
           finishingOrderId={finishingOrderId}
+          cancellingOrderId={cancellingOrderId}
           onFinishTracking={handleFinishTracking}
+          onCancelOrder={handleCancelOrder}
           onRefresh={() => {
             void refreshMyOrders();
           }}

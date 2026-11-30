@@ -48,6 +48,7 @@ interface CartDrawerProps {
   items: CartItem[];
   liveOrders?: Order[];
   finishingOrderId?: string | null;
+  cancellingOrderId?: string | null;
   defaultCustomerName?: string;
   miniAppPlatform?: string;
   miniAppUserId?: string;
@@ -58,6 +59,7 @@ interface CartDrawerProps {
   onOrderCreated: (order: Order) => void;
   onRepeatOrder?: (order: Order) => void;
   onFinishTracking?: (orderId: string) => void;
+  onCancelOrder?: (orderId: string) => void;
   onRefreshOrders?: () => void;
   onStartCheckout?: (subtotal: number, itemCount: number) => void;
 }
@@ -95,6 +97,7 @@ export function CartDrawer({
   items,
   liveOrders = [],
   finishingOrderId = null,
+  cancellingOrderId = null,
   defaultCustomerName = '',
   miniAppPlatform = '',
   miniAppUserId = '',
@@ -105,6 +108,7 @@ export function CartDrawer({
   onOrderCreated,
   onRepeatOrder,
   onFinishTracking,
+  onCancelOrder,
   onRefreshOrders,
   onStartCheckout,
 }: CartDrawerProps) {
@@ -504,7 +508,9 @@ export function CartDrawer({
                 <OrderTrackerTimeline
                   order={liveConfirmedOrder}
                   finishing={finishingOrderId === liveConfirmedOrder.id}
+                  cancelling={cancellingOrderId === liveConfirmedOrder.id}
                   onFinishTracking={onFinishTracking}
+                  onCancelOrder={onCancelOrder}
                   onRefresh={onRefreshOrders}
                 />
 
@@ -636,7 +642,9 @@ export function CartDrawer({
                                 order={order}
                                 compact
                                 finishing={finishingOrderId === order.id}
+                                cancelling={cancellingOrderId === order.id}
                                 onFinishTracking={onFinishTracking}
+                                onCancelOrder={onCancelOrder}
                                 onRefresh={onRefreshOrders}
                               />
                             )}
