@@ -23,9 +23,16 @@ import {
   Users,
   TrendingUp,
   Activity,
+  Trophy,
+  Gift,
+  Ticket,
+  RotateCcw,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   Category,
+  ContestConfig,
   DEFAULT_STORE_SETTINGS,
   Order,
   Product,
@@ -35,6 +42,7 @@ import {
   formatPrice,
   formatQuantity,
   normalizeSearchText,
+  pluralizeRu,
 } from '../types/store';
 import { ResilientImage } from './ResilientImage';
 import { DetailedAnalyticsModal } from './DetailedAnalyticsModal';
@@ -52,8 +60,27 @@ interface AdminPanelModalProps {
   onRefreshOrders: (tokenOverride?: string | null) => Promise<void>;
 }
 
-type AdminTab = 'products' | 'categories' | 'orders' | 'stats' | 'settings';
+type AdminTab = 'products' | 'categories' | 'orders' | 'stats' | 'contest' | 'settings';
 type StatsPreset = 'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom';
+
+interface AdminContestEligibleOrder {
+  id: string;
+  orderNumber: string;
+  customerName: string;
+  phone: string;
+  total: number;
+  status: Order['status'];
+  createdAt: string;
+  tickets: number;
+}
+
+interface AdminContestPayload {
+  contest: ContestConfig;
+  eligibleOrdersCount: number;
+  totalTickets: number;
+  eligiblePreview: AdminContestEligibleOrder[];
+  telegramSentTo?: number;
+}
 
 function toLocalDateStr(d: Date): string {
   const yyyy = d.getFullYear();
@@ -223,6 +250,54 @@ export function AdminPanelModal({
     setSettingsDraft(settings);
   }, [settings]);
 
+  // Contest / Raffle state
+  const [contestDraft, setContestDraft] = useState<ContestConfig | null>(null);
+  const [contestStats, setContestStats] = useState<{
+    eligibleOrdersCount: number;
+    totalTickets: number;
+    eligiblePreview: AdminContestEligibleOrder[];
+  }>({
+    eligibleOrdersCount: 0,
+    totalTickets: 0,
+    eligiblePreview: [],
+  });
+  const [contestLoading, setContestLoading] = useState(false);
+  const [contestDrawing, setContestDrawing] = useState(false);
+  const [contestSendTelegramOnDraw, setContestSendTelegramOnDraw] = useState(true);
+  const [confirmResetDraw, setConfirmResetDraw] = useState(false);
+  const [showEligibleList, setShowEligibleList] = useState(false);
+  const [showDrawHistory, setShowDrawHistory] = useState(false);
+
+  const applyContestPayload = useCallback((payload: AdminContestPayload) => {
+    setContestDraft(payload.contest);
+    setContestStats({
+      eligibleOrdersCount: payload.eligibleOrdersCount || 0,
+      totalTickets: payload.totalTickets || 0,
+      eligiblePreview: Array.isArray(payload.eligiblePreview) ? payload.eligiblePreview : [],
+    });
+  }, []);
+
+  const fetchAdminContest = useCallback(
+    async (tokenOverride?: string | null) => {
+      const token = tokenOverride !== undefined ? tokenOverride : adminTokenRef.current;
+      setContestLoading(true);
+      try {
+        const res = await fetch('/api/admin/contest', {
+          credentials: 'include',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as AdminContestPayload;
+        applyContestPayload(data);
+      } catch {
+        // Keep current contest state
+      } finally {
+        setContestLoading(false);
+      }
+    },
+    [applyContestPayload],
+  );
+
   const applyStatsPreset = (preset: Exclude<StatsPreset, 'custom'>) => {
     setStatsPreset(preset);
     const range = getPresetRange(preset);
@@ -310,6 +385,7 @@ export function AdminPanelModal({
             statsRangeRef.current.to,
             adminTokenRef.current,
           );
+          void fetchAdminContest(adminTokenRef.current);
         }
       })
       .catch(() => {
@@ -323,11 +399,15 @@ export function AdminPanelModal({
     return () => {
       active = false;
     };
-  }, [isOpen, onRefreshOrders, fetchAdminAnalytics]);
+  }, [isOpen, onRefreshOrders, fetchAdminAnalytics, fetchAdminContest]);
 
-  // Keep orders and statistics up to date when viewing Orders or Stats tabs
+  // Keep orders and statistics up to date when viewing Orders, Stats, or Contest tabs
   useEffect(() => {
     if (!isOpen || !authenticated) return;
+    if (tab === 'contest') {
+      void fetchAdminContest(adminTokenRef.current);
+      return;
+    }
     if (tab !== 'orders' && tab !== 'stats') return;
     void onRefreshOrders(adminTokenRef.current);
     if (tab === 'stats') {
@@ -340,7 +420,7 @@ export function AdminPanelModal({
       }
     }, 6000);
     return () => window.clearInterval(timer);
-  }, [isOpen, authenticated, tab, onRefreshOrders, fetchAdminAnalytics]);
+  }, [isOpen, authenticated, tab, onRefreshOrders, fetchAdminAnalytics, fetchAdminContest]);
 
   // Refresh visit analytics immediately when stats date filter changes
   useEffect(() => {
@@ -450,6 +530,7 @@ export function AdminPanelModal({
       await Promise.all([
         onRefreshOrders(nextToken),
         fetchAdminAnalytics(statsRangeRef.current.from, statsRangeRef.current.to, nextToken),
+        fetchAdminContest(nextToken),
       ]);
     } catch {
       setAuthError('Ошибка соединения с сервером');
@@ -859,6 +940,143 @@ export function AdminPanelModal({
     }
   };
 
+  const handleSaveContest = async (nextConfig: ContestConfig, customSuccessMsg?: string) => {
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch('/api/admin/contest', {
+        method: 'PUT',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          enabled: nextConfig.enabled,
+          title: nextConfig.title,
+          prizeDescription: nextConfig.prizeDescription,
+          startDate: nextConfig.startDate,
+          endDate: nextConfig.endDate,
+          winnersCount: nextConfig.winnersCount,
+          minOrderTotal: nextConfig.minOrderTotal,
+          ticketMode: nextConfig.ticketMode,
+          ticketStepAmount: nextConfig.ticketStepAmount,
+          showPublicWinners: nextConfig.showPublicWinners,
+        }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const err = (await res.json()) as { error?: string };
+        throw new Error(err.error || 'Не удалось сохранить настройки розыгрыша');
+      }
+      const data = (await res.json()) as AdminContestPayload;
+      applyContestPayload(data);
+      await onRefreshStore();
+      notify(customSuccessMsg || 'Настройки розыгрыша сохранены');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка сохранения розыгрыша');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRunContestDraw = async () => {
+    if (!contestDraft) return;
+    setContestDrawing(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch('/api/admin/contest/draw', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          title: contestDraft.title,
+          startDate: contestDraft.startDate,
+          endDate: contestDraft.endDate,
+          winnersCount: contestDraft.winnersCount,
+          minOrderTotal: contestDraft.minOrderTotal,
+          ticketMode: contestDraft.ticketMode,
+          ticketStepAmount: contestDraft.ticketStepAmount,
+          sendToTelegram: contestSendTelegramOnDraw,
+        }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = (await res.json()) as AdminContestPayload & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Не удалось провести розыгрыш');
+      }
+      applyContestPayload(data);
+      setConfirmResetDraw(false);
+      await onRefreshStore();
+      const count = data.contest.lastDraw?.winners.length || 0;
+      const tgNote =
+        contestSendTelegramOnDraw && (data.telegramSentTo || 0) > 0
+          ? ' и отправлены в Telegram'
+          : '';
+      notify(`Победители выбраны (${count})${tgNote}`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка проведения розыгрыша');
+    } finally {
+      setContestDrawing(false);
+    }
+  };
+
+  const handleResetContestDraw = async () => {
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch('/api/admin/contest/reset-draw', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        throw new Error('Не удалось сбросить результат розыгрыша');
+      }
+      const data = (await res.json()) as AdminContestPayload;
+      applyContestPayload(data);
+      setConfirmResetDraw(false);
+      await onRefreshStore();
+      notify('Текущий результат розыгрыша сброшен');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка сброса результата');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSendContestToTelegram = async () => {
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch('/api/admin/contest/notify-telegram', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = (await res.json()) as { ok?: boolean; sentTo?: number; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Не удалось отправить итоги в Telegram');
+      }
+      notify('Итоги розыгрыша отправлены в Telegram');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка отправки в Telegram');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/80 backdrop-blur-[3px]"
@@ -1048,6 +1266,21 @@ export function AdminPanelModal({
                 >
                   <BarChart3 className="w-4 h-4" />
                   <span>Статистика</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('contest')}
+                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    tab === 'contest'
+                      ? 'border-[#FACC15] text-[#FACC15]'
+                      : 'border-transparent text-white/65 hover:text-white'
+                  }`}
+                >
+                  <Trophy className="w-4 h-4" />
+                  <span>Розыгрыш</span>
+                  {contestDraft?.enabled && (
+                    <span className="w-2 h-2 rounded-full bg-emerald-400" title="Конкурс включён" />
+                  )}
                 </button>
                 <button
                   type="button"
@@ -2370,6 +2603,533 @@ export function AdminPanelModal({
                       </div>
                     </form>
                   </div>
+                </div>
+              )}
+
+              {tab === 'contest' && (
+                <div className="max-w-3xl space-y-5">
+                  {contestLoading && !contestDraft ? (
+                    <div className="p-8 text-center text-sm text-white/60 bg-[#171918] border border-white/10 rounded-xl">
+                      Загрузка настроек конкурса...
+                    </div>
+                  ) : contestDraft ? (
+                    <>
+                      {/* On/Off Switch Card */}
+                      <div className="bg-[#171918] border border-white/15 rounded-xl p-5 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-4">
+                          <div className="flex items-start gap-3">
+                            <div className="w-10 h-10 rounded-xl bg-[#FACC15]/15 border border-[#FACC15]/40 flex items-center justify-center text-[#FACC15] shrink-0">
+                              <Trophy className="w-5 h-5" />
+                            </div>
+                            <div>
+                              <h3 className="font-display text-base font-semibold text-white">
+                                Розыгрыш среди выполненных заказов
+                              </h3>
+                              <p className="text-xs text-white/65 mt-0.5">
+                                Когда выключатель активен, на сайте появляется блок конкурса и покупатели видят условия, свои билеты и победителей.
+                              </p>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => {
+                              const next = { ...contestDraft, enabled: !contestDraft.enabled };
+                              setContestDraft(next);
+                              void handleSaveContest(
+                                next,
+                                next.enabled
+                                  ? 'Конкурс включён на сайте'
+                                  : 'Конкурс выключен',
+                              );
+                            }}
+                            className={`relative inline-flex items-center gap-2.5 px-4 h-10 rounded-lg font-semibold text-xs transition-colors cursor-pointer shrink-0 ${
+                              contestDraft.enabled
+                                ? 'bg-[#FACC15] text-[#0C0D0D]'
+                                : 'bg-white/10 text-white/75 hover:bg-white/15'
+                            }`}
+                          >
+                            <span
+                              className={`w-2.5 h-2.5 rounded-full ${
+                                contestDraft.enabled ? 'bg-emerald-700' : 'bg-white/40'
+                              }`}
+                            />
+                            <span>{contestDraft.enabled ? 'Конкурс ВКЛЮЧЁН' : 'Конкурс ВЫКЛЮЧЕН'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Configuration Form */}
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveContest(contestDraft);
+                        }}
+                        className="bg-[#171918] border border-white/15 rounded-xl p-5 space-y-4"
+                      >
+                        <div className="text-sm font-semibold text-[#FACC15] flex items-center gap-2">
+                          <Gift className="w-4 h-4" />
+                          <span>Параметры и даты проведения</span>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-white/75 mb-1.5">
+                            Название розыгрыша
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={contestDraft.title}
+                            onChange={(e) =>
+                              setContestDraft({ ...contestDraft, title: e.target.value })
+                            }
+                            placeholder="Например: Розыгрыш призов среди заказов ПИКНИК"
+                            className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-white/75 mb-1.5">
+                            Что разыгрываем (описание приза и условий)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={contestDraft.prizeDescription}
+                            onChange={(e) =>
+                              setContestDraft({ ...contestDraft, prizeDescription: e.target.value })
+                            }
+                            placeholder="Например: Мясной набор к шашлыку и подарочные сертификаты на заказы!"
+                            className="w-full p-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15] resize-y"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Дата старта (МСК)
+                            </label>
+                            <input
+                              type="date"
+                              required
+                              value={contestDraft.startDate}
+                              onChange={(e) =>
+                                setContestDraft({ ...contestDraft, startDate: e.target.value })
+                              }
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Дата окончания (МСК)
+                            </label>
+                            <input
+                              type="date"
+                              required
+                              value={contestDraft.endDate}
+                              onChange={(e) =>
+                                setContestDraft({ ...contestDraft, endDate: e.target.value })
+                              }
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Количество победителей (от 1 до 20)
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="number"
+                                min={1}
+                                max={20}
+                                value={contestDraft.winnersCount}
+                                onChange={(e) =>
+                                  setContestDraft({
+                                    ...contestDraft,
+                                    winnersCount: Math.max(1, Math.min(20, Number(e.target.value) || 1)),
+                                  })
+                                }
+                                className="w-24 h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                              />
+                              <div className="flex items-center gap-1">
+                                {[1, 2, 3, 5].map((n) => (
+                                  <button
+                                    key={n}
+                                    type="button"
+                                    onClick={() =>
+                                      setContestDraft({ ...contestDraft, winnersCount: n })
+                                    }
+                                    className={`px-2.5 h-9 rounded-lg border text-xs font-semibold cursor-pointer ${
+                                      contestDraft.winnersCount === n
+                                        ? 'border-[#FACC15] bg-[#FACC15]/20 text-[#FACC15]'
+                                        : 'border-white/15 bg-[#0C0D0D] text-white/70 hover:text-white'
+                                    }`}
+                                  >
+                                    {n}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Мин. сумма заказа для участия (₽, 0 = любая)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              step={100}
+                              value={contestDraft.minOrderTotal}
+                              onChange={(e) =>
+                                setContestDraft({
+                                  ...contestDraft,
+                                  minOrderTotal: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Принцип начисления шансов (билетов)
+                            </label>
+                            <select
+                              value={contestDraft.ticketMode}
+                              onChange={(e) =>
+                                setContestDraft({
+                                  ...contestDraft,
+                                  ticketMode:
+                                    e.target.value === 'per_step' ? 'per_step' : 'per_order',
+                                })
+                              }
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            >
+                              <option value="per_order">1 выполненный заказ = 1 билет (равные шансы)</option>
+                              <option value="per_step">1 билет за каждые N ₽ в чеке</option>
+                            </select>
+                          </div>
+
+                          {contestDraft.ticketMode === 'per_step' && (
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                Шаг для 1 билета (₽)
+                              </label>
+                              <input
+                                type="number"
+                                min={100}
+                                step={100}
+                                value={contestDraft.ticketStepAmount}
+                                onChange={(e) =>
+                                  setContestDraft({
+                                    ...contestDraft,
+                                    ticketStepAmount: Math.max(100, Number(e.target.value) || 1000),
+                                  })
+                                }
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        <label className="flex items-center gap-2.5 text-xs text-white/85 pt-1 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={contestDraft.showPublicWinners}
+                            onChange={(e) =>
+                              setContestDraft({
+                                ...contestDraft,
+                                showPublicWinners: e.target.checked,
+                              })
+                            }
+                            className="w-4 h-4 accent-[#FACC15]"
+                          />
+                          <span>
+                            Показывать список победителей на сайте (только номер заказа, имя и последние 4 цифры телефона)
+                          </span>
+                        </label>
+
+                        <div className="flex justify-end pt-2 border-t border-white/10">
+                          <button
+                            type="submit"
+                            disabled={saving}
+                            className="inline-flex items-center gap-2 px-5 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="w-4 h-4" />
+                            <span>{saving ? 'Сохранение...' : 'Сохранить настройки конкурса'}</span>
+                          </button>
+                        </div>
+                      </form>
+
+                      {/* Eligible participants & Draw controls */}
+                      <div className="bg-[#171918] border border-white/15 rounded-xl p-5 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <h4 className="text-sm font-semibold text-white flex items-center gap-2">
+                              <Ticket className="w-4 h-4 text-[#FACC15]" />
+                              <span>Участники и проведение розыгрыша</span>
+                            </h4>
+                            <p className="text-xs text-white/60 mt-0.5">
+                              В базу попадают только заказы со статусом «Выполнен» или «Завершён» за выбранный период.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void fetchAdminContest()}
+                            disabled={contestLoading}
+                            className="inline-flex items-center gap-1.5 px-3 h-9 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white/80 hover:border-[#FACC15]/50 hover:text-[#FACC15] cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${contestLoading ? 'animate-spin' : ''}`} />
+                            <span>Пересчитать</span>
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <div className="rounded-lg border border-white/10 bg-[#0C0D0D] p-3">
+                            <div className="text-[11px] text-white/55">Подходящих заказов</div>
+                            <div className="text-xl font-bold text-white tabular-nums mt-0.5">
+                              {contestStats.eligibleOrdersCount}
+                            </div>
+                          </div>
+                          <div className="rounded-lg border border-white/10 bg-[#0C0D0D] p-3">
+                            <div className="text-[11px] text-white/55">Всего билетов в пуле</div>
+                            <div className="text-xl font-bold text-[#FACC15] tabular-nums mt-0.5">
+                              {contestStats.totalTickets}
+                            </div>
+                          </div>
+                          <div className="rounded-lg border border-white/10 bg-[#0C0D0D] p-3">
+                            <div className="text-[11px] text-white/55">Будет выбрано мест</div>
+                            <div className="text-xl font-bold text-emerald-400 tabular-nums mt-0.5">
+                              {Math.min(contestDraft.winnersCount, contestStats.eligibleOrdersCount)}
+                            </div>
+                          </div>
+                        </div>
+
+                        {contestStats.eligiblePreview.length > 0 && (
+                          <div className="rounded-lg border border-white/10 bg-[#0C0D0D] overflow-hidden">
+                            <button
+                              type="button"
+                              onClick={() => setShowEligibleList((v) => !v)}
+                              className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-medium text-white/80 hover:text-white cursor-pointer"
+                            >
+                              <span>
+                                Список заказов-участников ({contestStats.eligibleOrdersCount})
+                              </span>
+                              {showEligibleList ? (
+                                <ChevronUp className="w-4 h-4" />
+                              ) : (
+                                <ChevronDown className="w-4 h-4" />
+                              )}
+                            </button>
+                            {showEligibleList && (
+                              <div className="max-h-56 overflow-y-auto border-t border-white/10 divide-y divide-white/10 text-xs">
+                                {contestStats.eligiblePreview.map((ord) => (
+                                  <div
+                                    key={ord.id}
+                                    className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2"
+                                  >
+                                    <div className="min-w-0">
+                                      <span className="font-semibold text-white">
+                                        {ord.orderNumber}
+                                      </span>{' '}
+                                      <span className="text-white/75">— {ord.customerName}</span>{' '}
+                                      <span className="text-white/50">({ord.phone})</span>
+                                    </div>
+                                    <div className="flex items-center gap-3 shrink-0 tabular-nums">
+                                      <span className="text-white/70">{formatPrice(ord.total)}</span>
+                                      <span className="px-2 py-0.5 rounded bg-[#FACC15]/15 text-[#FACC15] font-semibold">
+                                        {ord.tickets}{' '}
+                                        {pluralizeRu(ord.tickets, 'билет', 'билета', 'билетов')}
+                                      </span>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
+                          <label className="flex items-center gap-2 text-xs text-white/80 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={contestSendTelegramOnDraw}
+                              onChange={(e) => setContestSendTelegramOnDraw(e.target.checked)}
+                              className="w-4 h-4 accent-[#FACC15]"
+                            />
+                            <span>Сразу отправить список победителей в Telegram</span>
+                          </label>
+
+                          <button
+                            type="button"
+                            disabled={contestDrawing || contestStats.eligibleOrdersCount === 0}
+                            onClick={() => void handleRunContestDraw()}
+                            className="inline-flex items-center gap-2 px-5 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-bold hover:bg-[#EAB308] disabled:opacity-45 cursor-pointer"
+                          >
+                            <Trophy className="w-4 h-4" />
+                            <span>
+                              {contestDrawing
+                                ? 'Выбираем победителей...'
+                                : contestDraft.lastDraw
+                                  ? 'Переиграть (выбрать новых победителей)'
+                                  : 'Провести розыгрыш'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Current Winners Result Card */}
+                      {contestDraft.lastDraw && contestDraft.lastDraw.winners.length > 0 && (
+                        <div className="bg-[#171918] border border-emerald-500/35 rounded-xl p-5 space-y-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <h4 className="text-sm font-semibold text-emerald-300 flex items-center gap-2">
+                                <Trophy className="w-4 h-4" />
+                                <span>Текущие победители розыгрыша</span>
+                              </h4>
+                              <p className="text-[11px] text-white/55 mt-0.5">
+                                Проведён:{' '}
+                                {new Intl.DateTimeFormat('ru-RU', {
+                                  dateStyle: 'medium',
+                                  timeStyle: 'short',
+                                }).format(new Date(contestDraft.lastDraw.drawnAt))}{' '}
+                                · Участвовало заказов: {contestDraft.lastDraw.eligibleOrdersCount}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="space-y-2">
+                            {contestDraft.lastDraw.winners.map((w) => (
+                              <div
+                                key={`${w.place}_${w.orderNumber}`}
+                                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#0C0D0D] px-3.5 py-2.5 text-xs"
+                              >
+                                <div className="flex items-center gap-3 min-w-0">
+                                  <span className="w-7 h-7 rounded-lg bg-[#FACC15] text-[#0C0D0D] font-bold flex items-center justify-center shrink-0">
+                                    {w.place}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <div className="font-semibold text-white">
+                                      Заказ {w.orderNumber} — {w.customerName || w.maskedName}
+                                    </div>
+                                    {w.phone && (
+                                      <a
+                                        href={`tel:${w.phone.replace(/[^\d+]/g, '')}`}
+                                        className="text-[11px] text-[#FACC15] hover:underline"
+                                      >
+                                        {w.phone}
+                                      </a>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="font-semibold text-white tabular-nums">
+                                  {formatPrice(w.total)}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/10">
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => void handleSendContestToTelegram()}
+                              className="inline-flex items-center gap-2 px-4 h-9 rounded-lg border border-[#FACC15]/45 bg-[#FACC15]/10 text-xs font-semibold text-[#FACC15] hover:bg-[#FACC15] hover:text-[#0C0D0D] disabled:opacity-50 cursor-pointer"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              <span>Отправить итоги в Telegram</span>
+                            </button>
+
+                            {!confirmResetDraw ? (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => setConfirmResetDraw(true)}
+                                className="inline-flex items-center gap-1.5 px-3.5 h-9 rounded-lg border border-red-500/35 bg-red-500/10 text-xs font-medium text-red-300 hover:bg-red-500 hover:text-white cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>Сбросить итоги</span>
+                              </button>
+                            ) : (
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={() => void handleResetContestDraw()}
+                                  className="px-3 h-9 rounded-lg bg-red-500 text-white text-xs font-semibold hover:bg-red-600 cursor-pointer"
+                                >
+                                  Подтвердить сброс
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmResetDraw(false)}
+                                  className="px-3 h-9 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs text-white/80 hover:text-white cursor-pointer"
+                                >
+                                  Отмена
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Draw History */}
+                      {contestDraft.drawHistory && contestDraft.drawHistory.length > 0 && (
+                        <div className="bg-[#171918] border border-white/15 rounded-xl overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() => setShowDrawHistory((v) => !v)}
+                            className="w-full px-5 py-3.5 flex items-center justify-between text-xs font-semibold text-white/80 hover:text-white cursor-pointer"
+                          >
+                            <span>Архив проведённых розыгрышей ({contestDraft.drawHistory.length})</span>
+                            {showDrawHistory ? (
+                              <ChevronUp className="w-4 h-4" />
+                            ) : (
+                              <ChevronDown className="w-4 h-4" />
+                            )}
+                          </button>
+                          {showDrawHistory && (
+                            <div className="border-t border-white/10 divide-y divide-white/10">
+                              {contestDraft.drawHistory.map((h) => (
+                                <div key={h.id} className="p-4 space-y-2 text-xs">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="font-semibold text-white">{h.title}</span>
+                                    <span className="text-white/50">
+                                      {new Intl.DateTimeFormat('ru-RU', {
+                                        dateStyle: 'short',
+                                        timeStyle: 'short',
+                                      }).format(new Date(h.drawnAt))}{' '}
+                                      · {h.startDate} — {h.endDate}
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap gap-2">
+                                    {h.winners.map((w) => (
+                                      <span
+                                        key={`${h.id}_${w.place}`}
+                                        className="px-2.5 py-1 rounded-md bg-[#0C0D0D] border border-white/10 text-white/85"
+                                      >
+                                        #{w.place} {w.orderNumber} ({w.customerName || w.maskedName})
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="p-8 text-center text-sm text-white/60 bg-[#171918] border border-white/10 rounded-xl">
+                      Не удалось загрузить настройки конкурса.
+                    </div>
+                  )}
                 </div>
               )}
             </div>

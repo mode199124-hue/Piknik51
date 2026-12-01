@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CartItem,
   Category,
+  ContestConfig,
   DEFAULT_STORE_SETTINGS,
   Order,
   Product,
@@ -10,7 +11,7 @@ import {
   getCartItemUnitPrice,
   getInitialOrderWeight,
 } from './types/store';
-import { ExternalLink } from 'lucide-react';
+import { ChevronRight, ExternalLink, Trophy } from 'lucide-react';
 import { Header } from './components/Header';
 import { HeroCategorySlider } from './components/HeroCategorySlider';
 import { CatalogSection } from './components/CatalogSection';
@@ -24,6 +25,7 @@ import { AdminPanelModal } from './components/AdminPanelModal';
 import { PrivacyPolicyModal } from './components/PrivacyPolicyModal';
 import { ActiveOrderTracker } from './components/ActiveOrderTracker';
 import { PwaInstallModal } from './components/PwaInstallModal';
+import { ContestModal } from './components/ContestModal';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { useMiniApp } from './hooks/useMiniApp';
 import {
@@ -54,6 +56,7 @@ export default function App() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [settings, setSettings] = useState<StoreSettings>(DEFAULT_STORE_SETTINGS);
+  const [contest, setContest] = useState<ContestConfig | null>(null);
   const [myOrders, setMyOrders] = useState<Order[]>([]);
   const [adminOrders, setAdminOrders] = useState<Order[]>([]);
   const [activeCategory, setActiveCategory] = useState<string>('all');
@@ -85,6 +88,7 @@ export default function App() {
   const [isAdminOpen, setIsAdminOpen] = useState<boolean>(() => isAdminLocation());
   const [isPrivacyOpen, setIsPrivacyOpen] = useState(false);
   const [isPwaOpen, setIsPwaOpen] = useState(false);
+  const [isContestOpen, setIsContestOpen] = useState(false);
   const [finishingOrderId, setFinishingOrderId] = useState<string | null>(null);
   const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
@@ -94,6 +98,7 @@ export default function App() {
       selectedProduct ||
       isCartOpen ||
       isHistoryOpen ||
+      isContestOpen ||
       isPrivacyOpen ||
       isPwaOpen ||
       isAdminOpen,
@@ -108,6 +113,8 @@ export default function App() {
       setIsCartOpen(false);
     } else if (isHistoryOpen) {
       setIsHistoryOpen(false);
+    } else if (isContestOpen) {
+      setIsContestOpen(false);
     } else if (isPrivacyOpen) {
       setIsPrivacyOpen(false);
     } else if (isPwaOpen) {
@@ -120,6 +127,7 @@ export default function App() {
     selectedProduct,
     isCartOpen,
     isHistoryOpen,
+    isContestOpen,
     isPrivacyOpen,
     isPwaOpen,
     isAdminOpen,
@@ -189,6 +197,7 @@ export default function App() {
         categories: Category[];
         products: Product[];
         settings?: StoreSettings;
+        contest?: ContestConfig;
       };
       const nextCategories = data.categories || [];
       const nextProducts = data.products || [];
@@ -197,6 +206,7 @@ export default function App() {
       if (data.settings) {
         setSettings(data.settings);
       }
+      setContest(data.contest ?? null);
 
       // Automatically sync active cart items with updated product prices & variants
       setCartItems((prev) =>
@@ -672,6 +682,43 @@ export default function App() {
             onSelectCategory={handleCategoryChange}
           />
         )}
+        {contest?.enabled && (
+          <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-5 pb-1">
+            <button
+              type="button"
+              onClick={() => {
+                void refreshMyOrders();
+                setIsContestOpen(true);
+              }}
+              className="w-full text-left rounded-2xl border border-[#FACC15]/35 bg-gradient-to-r from-[#171918] via-[#1B1A12] to-[#171918] hover:border-[#FACC15]/70 p-4 sm:px-6 sm:py-4 flex items-center justify-between gap-4 transition-all group cursor-pointer shadow-lg"
+            >
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="w-11 h-11 rounded-xl bg-[#FACC15]/15 border border-[#FACC15]/40 flex items-center justify-center text-[#FACC15] shrink-0">
+                  <Trophy className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-display text-sm sm:text-base font-bold text-white truncate">
+                      {contest.title}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-[#FACC15] text-[#0C0D0D] text-[10px] font-bold uppercase tracking-wide shrink-0">
+                      {contest.showPublicWinners && contest.lastDraw?.winners?.length
+                        ? 'Итоги подведены'
+                        : 'Розыгрыш'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-white/70 truncate mt-0.5">
+                    {contest.prizeDescription} · {contest.startDate} — {contest.endDate}
+                  </p>
+                </div>
+              </div>
+              <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#FACC15] group-hover:translate-x-0.5 transition-transform shrink-0">
+                <span className="hidden sm:inline">Условия и билеты</span>
+                <ChevronRight className="w-4 h-4" />
+              </div>
+            </button>
+          </section>
+        )}
         <CatalogSection
           categories={categories}
           products={products}
@@ -794,7 +841,17 @@ export default function App() {
         onClose={() => setIsPwaOpen(false)}
       />
 
-      {!isCartOpen && !isHistoryOpen && !isAdminOpen && (
+      <ContestModal
+        isOpen={isContestOpen}
+        onClose={() => setIsContestOpen(false)}
+        contest={contest}
+        orders={myOrders}
+        onGoToCatalog={() => {
+          document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' });
+        }}
+      />
+
+      {!isCartOpen && !isHistoryOpen && !isContestOpen && !isAdminOpen && (
         <ActiveOrderTracker
           orders={myOrders}
           finishingOrderId={finishingOrderId}

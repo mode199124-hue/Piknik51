@@ -343,17 +343,170 @@ export interface ActivityEventRecord {
   query?: string;
 }
 
+export interface ContestWinnerRecord {
+  place: number;
+  orderId: string;
+  orderNumber: string;
+  customerName: string;
+  maskedName: string;
+  phone: string;
+  total: number;
+  createdAt: string;
+}
+
+export interface ContestDrawHistoryRecord {
+  id: string;
+  drawnAt: string;
+  title: string;
+  startDate: string;
+  endDate: string;
+  winnersCount: number;
+  eligibleOrdersCount: number;
+  winners: ContestWinnerRecord[];
+}
+
+export interface ContestConfigRecord {
+  enabled: boolean;
+  title: string;
+  prizeDescription: string;
+  startDate: string;
+  endDate: string;
+  winnersCount: number;
+  minOrderTotal: number;
+  ticketMode: 'per_order' | 'per_step';
+  ticketStepAmount: number;
+  showPublicWinners: boolean;
+  lastDraw?: ContestDrawHistoryRecord | null;
+  drawHistory?: ContestDrawHistoryRecord[];
+}
+
 interface StoreDatabase {
   categories: CategoryRecord[];
   products: ProductRecord[];
   orders: OrderRecord[];
   settings?: StoreSettingsRecord;
+  contest?: ContestConfigRecord;
   telegramUpdateOffset?: number;
   lastDailyReportDate?: string;
   phoneToTelegramChat?: Record<string, string>;
   phoneToMaxChat?: Record<string, string>;
   visitAnalytics?: Record<string, DailyVisitRecord>;
   activityEvents?: ActivityEventRecord[];
+}
+
+function getDefaultContestDates(): { startDate: string; endDate: string } {
+  const mskNow = getMoscowDateTimeParts();
+  const [y, m] = mskNow.dateIso.split('-').map(Number);
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return {
+    startDate: `${String(y)}-${String(m).padStart(2, '0')}-01`,
+    endDate: `${String(y)}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`,
+  };
+}
+
+function normalizeContestConfig(raw?: Partial<ContestConfigRecord>): ContestConfigRecord {
+  const defaults = getDefaultContestDates();
+  const validDate = (val: unknown, fallback: string) =>
+    typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim()) ? val.trim() : fallback;
+
+  const winnersCount =
+    typeof raw?.winnersCount === 'number' && Number.isFinite(raw.winnersCount)
+      ? Math.min(20, Math.max(1, Math.round(raw.winnersCount)))
+      : 3;
+
+  const minOrderTotal =
+    typeof raw?.minOrderTotal === 'number' && Number.isFinite(raw.minOrderTotal)
+      ? Math.max(0, Math.round(raw.minOrderTotal))
+      : 0;
+
+  const ticketStepAmount =
+    typeof raw?.ticketStepAmount === 'number' && Number.isFinite(raw.ticketStepAmount)
+      ? Math.max(100, Math.round(raw.ticketStepAmount))
+      : 1000;
+
+  return {
+    enabled: raw?.enabled === true,
+    title:
+      typeof raw?.title === 'string' && raw.title.trim()
+        ? raw.title.trim().slice(0, 120)
+        : 'Розыгрыш призов среди покупателей «ПИКНИК»',
+    prizeDescription:
+      typeof raw?.prizeDescription === 'string' && raw.prizeDescription.trim()
+        ? raw.prizeDescription.trim().slice(0, 300)
+        : 'Фирменный пикник-бокс с мясом и пельменями, а также подарки к следующим заказам',
+    startDate: validDate(raw?.startDate, defaults.startDate),
+    endDate: validDate(raw?.endDate, defaults.endDate),
+    winnersCount,
+    minOrderTotal,
+    ticketMode: raw?.ticketMode === 'per_step' ? 'per_step' : 'per_order',
+    ticketStepAmount,
+    showPublicWinners: raw?.showPublicWinners !== false,
+    lastDraw: raw?.lastDraw && Array.isArray(raw.lastDraw.winners) ? raw.lastDraw : null,
+    drawHistory: Array.isArray(raw?.drawHistory) ? raw.drawHistory.slice(0, 20) : [],
+  };
+}
+
+function maskCustomerForContest(customerName: string, phone: string): string {
+  const cleanName = (customerName || 'Покупатель').trim();
+  const firstPart = cleanName.split(/\s+/)[0] || 'Покупатель';
+  const digits = (phone || '').replace(/\D/g, '');
+  const tail = digits.length >= 4 ? digits.slice(-4) : digits;
+  return tail ? `${firstPart} (***${tail})` : firstPart;
+}
+
+function sanitizePublicContest(raw?: Partial<ContestConfigRecord>): ContestConfigRecord {
+  const cfg = normalizeContestConfig(raw);
+  const sanitizeDraw = (draw?: ContestDrawHistoryRecord | null): ContestDrawHistoryRecord | null => {
+    if (!draw) return null;
+    return {
+      ...draw,
+      winners: (draw.winners || []).map((w) => ({
+        place: w.place,
+        orderId: '',
+        orderNumber: w.orderNumber,
+        customerName: '',
+        maskedName: w.maskedName || maskCustomerForContest(w.customerName, w.phone),
+        phone: '',
+        total: w.total,
+        createdAt: w.createdAt,
+      })),
+    };
+  };
+
+  return {
+    ...cfg,
+    lastDraw: cfg.showPublicWinners ? sanitizeDraw(cfg.lastDraw) : null,
+    drawHistory: [],
+  };
+}
+
+function getEligibleContestOrders(db: StoreDatabase, contest: ContestConfigRecord) {
+  const start = contest.startDate;
+  const end = contest.endDate;
+  const minTotal = Number(contest.minOrderTotal) || 0;
+  const step = Math.max(100, Number(contest.ticketStepAmount) || 1000);
+
+  return db.orders
+    .filter((order) => {
+      if (order.status !== 'Выполнен' && order.status !== 'Завершён') return false;
+      if ((Number(order.total) || 0) < minTotal) return false;
+      const dt = new Date(order.createdAt);
+      if (Number.isNaN(dt.getTime())) return false;
+      const orderDateIso = getMoscowDateTimeParts(dt).dateIso;
+      if (start && orderDateIso < start) return false;
+      if (end && orderDateIso > end) return false;
+      return true;
+    })
+    .map((order) => {
+      const tickets =
+        contest.ticketMode === 'per_step'
+          ? Math.max(1, Math.floor((Number(order.total) || 0) / step))
+          : 1;
+      return {
+        order,
+        tickets,
+      };
+    });
 }
 
 function normalizeSettings(raw?: Partial<StoreSettingsRecord>): StoreSettingsRecord {
@@ -388,6 +541,7 @@ function loadStore(): StoreDatabase {
           })),
           orders: Array.isArray(parsed.orders) ? parsed.orders : [],
           settings: normalizeSettings(parsed.settings),
+          contest: normalizeContestConfig(parsed.contest),
           phoneToTelegramChat: parsed.phoneToTelegramChat || {},
           phoneToMaxChat: parsed.phoneToMaxChat || {},
           visitAnalytics: parsed.visitAnalytics && typeof parsed.visitAnalytics === 'object' ? parsed.visitAnalytics : {},
@@ -413,6 +567,7 @@ function loadStore(): StoreDatabase {
       products: seed.products || [],
       orders: seed.orders || [],
       settings: normalizeSettings(seed.settings),
+      contest: normalizeContestConfig(seed.contest),
       phoneToTelegramChat: {},
       phoneToMaxChat: {},
     };
@@ -425,6 +580,7 @@ function loadStore(): StoreDatabase {
     products: [],
     orders: [],
     settings: { ...DEFAULT_SETTINGS },
+    contest: normalizeContestConfig(),
     phoneToTelegramChat: {},
     phoneToMaxChat: {},
   };
@@ -2277,6 +2433,7 @@ async function startServer() {
       categories: sortedCategories,
       products: db.products,
       settings: normalizeSettings(db.settings),
+      contest: sanitizePublicContest(db.contest),
     });
   });
 
@@ -2306,6 +2463,194 @@ async function startServer() {
     db.settings = updated;
     saveStore(db);
     res.json(updated);
+  });
+
+  async function sendTelegramContestDrawReport(draw: ContestDrawHistoryRecord): Promise<number> {
+    const tg = getTelegramConfig();
+    if (!tg) return 0;
+
+    const winnersLines = draw.winners.map(
+      (w) =>
+        `${w.place}. 🏆 <b>Заказ ${escapeHtml(w.orderNumber)}</b> — ${escapeHtml(w.customerName)} · <code>${escapeHtml(w.phone)}</code> (${escapeHtml(formatMoney(w.total))})`,
+    );
+
+    const text = [
+      `🎉 <b>ПИКНИК · Итоги розыгрыша</b>`,
+      `📌 <b>${escapeHtml(draw.title)}</b>`,
+      `📅 Период: ${escapeHtml(draw.startDate)} — ${escapeHtml(draw.endDate)}`,
+      `🎟 Участвовало выполненных заказов: <b>${draw.eligibleOrdersCount}</b>`,
+      '',
+      `<b>Победители (${draw.winners.length}):</b>`,
+      ...winnersLines,
+    ].join('\n');
+
+    let sent = 0;
+    await Promise.all(
+      tg.chatIds.map(async (chatId) => {
+        const ok = await sendTelegramMessage(chatId, text);
+        if (ok) sent++;
+      }),
+    );
+    return sent;
+  }
+
+  function buildAdminContestPayload(db: StoreDatabase) {
+    const contest = normalizeContestConfig(db.contest);
+    const eligible = getEligibleContestOrders(db, contest);
+    const totalTickets = eligible.reduce((s, e) => s + e.tickets, 0);
+    return {
+      contest,
+      eligibleOrdersCount: eligible.length,
+      totalTickets,
+      eligiblePreview: eligible.slice(0, 50).map((e) => ({
+        id: e.order.id,
+        orderNumber: e.order.orderNumber,
+        customerName: e.order.customerName,
+        phone: e.order.phone,
+        total: e.order.total,
+        status: e.order.status,
+        createdAt: e.order.createdAt,
+        tickets: e.tickets,
+      })),
+    };
+  }
+
+  app.get('/api/admin/contest', requireAdmin, (_req, res) => {
+    const db = loadStore();
+    res.json(buildAdminContestPayload(db));
+  });
+
+  app.put('/api/admin/contest', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const current = normalizeContestConfig(db.contest);
+    const body = (req.body || {}) as Partial<ContestConfigRecord>;
+    const merged = normalizeContestConfig({
+      ...current,
+      ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+      ...(typeof body.title === 'string' ? { title: body.title } : {}),
+      ...(typeof body.prizeDescription === 'string' ? { prizeDescription: body.prizeDescription } : {}),
+      ...(typeof body.startDate === 'string' ? { startDate: body.startDate } : {}),
+      ...(typeof body.endDate === 'string' ? { endDate: body.endDate } : {}),
+      ...(typeof body.winnersCount === 'number' ? { winnersCount: body.winnersCount } : {}),
+      ...(typeof body.minOrderTotal === 'number' ? { minOrderTotal: body.minOrderTotal } : {}),
+      ...(body.ticketMode === 'per_order' || body.ticketMode === 'per_step'
+        ? { ticketMode: body.ticketMode }
+        : {}),
+      ...(typeof body.ticketStepAmount === 'number'
+        ? { ticketStepAmount: body.ticketStepAmount }
+        : {}),
+      ...(typeof body.showPublicWinners === 'boolean'
+        ? { showPublicWinners: body.showPublicWinners }
+        : {}),
+    });
+    db.contest = merged;
+    saveStore(db);
+    res.json(buildAdminContestPayload(db));
+  });
+
+  app.post('/api/admin/contest/draw', requireAdmin, async (req, res) => {
+    const db = loadStore();
+    const current = normalizeContestConfig(db.contest);
+    const body = (req.body || {}) as Partial<ContestConfigRecord> & { sendToTelegram?: boolean };
+    const effective = normalizeContestConfig({
+      ...current,
+      ...(typeof body.title === 'string' ? { title: body.title } : {}),
+      ...(typeof body.startDate === 'string' ? { startDate: body.startDate } : {}),
+      ...(typeof body.endDate === 'string' ? { endDate: body.endDate } : {}),
+      ...(typeof body.winnersCount === 'number' ? { winnersCount: body.winnersCount } : {}),
+      ...(typeof body.minOrderTotal === 'number' ? { minOrderTotal: body.minOrderTotal } : {}),
+      ...(body.ticketMode === 'per_order' || body.ticketMode === 'per_step'
+        ? { ticketMode: body.ticketMode }
+        : {}),
+      ...(typeof body.ticketStepAmount === 'number'
+        ? { ticketStepAmount: body.ticketStepAmount }
+        : {}),
+    });
+
+    const eligible = getEligibleContestOrders(db, effective);
+    if (eligible.length === 0) {
+      res.status(400).json({
+        error: 'За выбранные даты нет ни одного выполненного/завершённого заказа, подходящего под условия конкурса.',
+      });
+      return;
+    }
+
+    // Build weighted ticket pool & draw unique orders fairly via crypto.randomInt
+    let pool: OrderRecord[] = [];
+    for (const entry of eligible) {
+      for (let t = 0; t < entry.tickets; t++) {
+        pool.push(entry.order);
+      }
+    }
+
+    const targetWinners = Math.min(effective.winnersCount, eligible.length);
+    const winners: ContestWinnerRecord[] = [];
+    for (let place = 1; place <= targetWinners && pool.length > 0; place++) {
+      const idx = crypto.randomInt(0, pool.length);
+      const picked = pool[idx];
+      winners.push({
+        place,
+        orderId: picked.id,
+        orderNumber: picked.orderNumber,
+        customerName: picked.customerName,
+        maskedName: maskCustomerForContest(picked.customerName, picked.phone),
+        phone: picked.phone,
+        total: picked.total,
+        createdAt: picked.createdAt,
+      });
+      pool = pool.filter((o) => o.id !== picked.id);
+    }
+
+    const drawRecord: ContestDrawHistoryRecord = {
+      id: `draw_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      drawnAt: new Date().toISOString(),
+      title: effective.title,
+      startDate: effective.startDate,
+      endDate: effective.endDate,
+      winnersCount: winners.length,
+      eligibleOrdersCount: eligible.length,
+      winners,
+    };
+
+    const nextHistory = [drawRecord, ...(current.drawHistory || [])].slice(0, 20);
+    db.contest = {
+      ...effective,
+      lastDraw: drawRecord,
+      drawHistory: nextHistory,
+    };
+    saveStore(db);
+
+    let telegramSentTo = 0;
+    if (body.sendToTelegram) {
+      telegramSentTo = await sendTelegramContestDrawReport(drawRecord);
+    }
+
+    res.json({
+      ...buildAdminContestPayload(db),
+      telegramSentTo,
+    });
+  });
+
+  app.post('/api/admin/contest/reset-draw', requireAdmin, (_req, res) => {
+    const db = loadStore();
+    const current = normalizeContestConfig(db.contest);
+    db.contest = {
+      ...current,
+      lastDraw: null,
+    };
+    saveStore(db);
+    res.json(buildAdminContestPayload(db));
+  });
+
+  app.post('/api/admin/contest/notify-telegram', requireAdmin, async (_req, res) => {
+    const db = loadStore();
+    const current = normalizeContestConfig(db.contest);
+    if (!current.lastDraw || current.lastDraw.winners.length === 0) {
+      res.status(400).json({ error: 'Сначала проведите розыгрыш' });
+      return;
+    }
+    const sentTo = await sendTelegramContestDrawReport(current.lastDraw);
+    res.json({ ok: sentTo > 0, sentTo });
   });
 
   // Admin authentication endpoints

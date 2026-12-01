@@ -177,6 +177,43 @@ export interface StoreSettings {
   announcementLinkUrl: string;
 }
 
+export interface ContestWinner {
+  place: number;
+  orderId?: string;
+  orderNumber: string;
+  customerName?: string;
+  maskedName: string;
+  phone?: string;
+  total: number;
+  createdAt: string;
+}
+
+export interface ContestDrawHistory {
+  id: string;
+  drawnAt: string;
+  title: string;
+  startDate: string;
+  endDate: string;
+  winnersCount: number;
+  eligibleOrdersCount: number;
+  winners: ContestWinner[];
+}
+
+export interface ContestConfig {
+  enabled: boolean;
+  title: string;
+  prizeDescription: string;
+  startDate: string;
+  endDate: string;
+  winnersCount: number;
+  minOrderTotal: number;
+  ticketMode: 'per_order' | 'per_step';
+  ticketStepAmount: number;
+  showPublicWinners: boolean;
+  lastDraw?: ContestDrawHistory | null;
+  drawHistory?: ContestDrawHistory[];
+}
+
 export interface DailyVisitStats {
   dateIso: string;
   views: number;
