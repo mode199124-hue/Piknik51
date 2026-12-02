@@ -29,6 +29,9 @@ import {
   RotateCcw,
   ChevronDown,
   ChevronUp,
+  Newspaper,
+  KeyRound,
+  ExternalLink,
 } from 'lucide-react';
 import {
   Category,
@@ -39,6 +42,8 @@ import {
   ProductVariant,
   StoreSettings,
   VisitAnalyticsSummary,
+  VkFeedConfig,
+  VkPostItem,
   formatPrice,
   formatQuantity,
   normalizeSearchText,
@@ -58,10 +63,26 @@ interface AdminPanelModalProps {
   onAdminTokenChange?: (token: string | null) => void;
   onRefreshStore: () => Promise<void>;
   onRefreshOrders: (tokenOverride?: string | null) => Promise<void>;
+  onRefreshVk?: () => Promise<void>;
 }
 
-type AdminTab = 'products' | 'categories' | 'orders' | 'stats' | 'contest' | 'settings';
+type AdminTab = 'products' | 'categories' | 'orders' | 'stats' | 'contest' | 'vk' | 'settings';
 type StatsPreset = 'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom';
+
+interface AdminVkPayload {
+  config: VkFeedConfig;
+  tokenInfo: {
+    hasToken: boolean;
+    maskedToken: string;
+    source: 'env' | 'saved' | 'none';
+  };
+  groupName: string;
+  groupAvatar?: string;
+  groupUrl: string;
+  previewPosts: VkPostItem[];
+  updatedAt?: string;
+  lastError?: string;
+}
 
 interface AdminContestEligibleOrder {
   id: string;
@@ -161,6 +182,7 @@ export function AdminPanelModal({
   onAdminTokenChange,
   onRefreshStore,
   onRefreshOrders,
+  onRefreshVk,
 }: AdminPanelModalProps) {
   const adminTokenRef = useRef<string | null | undefined>(adminToken);
   adminTokenRef.current = adminToken;
@@ -298,6 +320,60 @@ export function AdminPanelModal({
     [applyContestPayload],
   );
 
+  // VK Feed admin state
+  const [vkDraft, setVkDraft] = useState<VkFeedConfig | null>(null);
+  const [vkTokenInfo, setVkTokenInfo] = useState<AdminVkPayload['tokenInfo']>({
+    hasToken: false,
+    maskedToken: '',
+    source: 'none',
+  });
+  const [vkTokenInput, setVkTokenInput] = useState('');
+  const [showVkTokenInput, setShowVkTokenInput] = useState(false);
+  const [vkPreviewPosts, setVkPreviewPosts] = useState<VkPostItem[]>([]);
+  const [vkMeta, setVkMeta] = useState<{
+    groupName: string;
+    groupUrl: string;
+    updatedAt?: string;
+    lastError?: string;
+  }>({
+    groupName: 'ПИКНИК · ВКонтакте',
+    groupUrl: 'https://vk.com/piknik_knd',
+  });
+  const [vkLoading, setVkLoading] = useState(false);
+
+  const applyVkPayload = useCallback((payload: AdminVkPayload) => {
+    setVkDraft(payload.config);
+    setVkTokenInfo(payload.tokenInfo);
+    setVkPreviewPosts(Array.isArray(payload.previewPosts) ? payload.previewPosts : []);
+    setVkMeta({
+      groupName: payload.groupName || 'ПИКНИК · ВКонтакте',
+      groupUrl: payload.groupUrl || 'https://vk.com/piknik_knd',
+      updatedAt: payload.updatedAt,
+      lastError: payload.lastError,
+    });
+  }, []);
+
+  const fetchAdminVk = useCallback(
+    async (tokenOverride?: string | null) => {
+      const token = tokenOverride !== undefined ? tokenOverride : adminTokenRef.current;
+      setVkLoading(true);
+      try {
+        const res = await fetch('/api/admin/vk', {
+          credentials: 'include',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as AdminVkPayload;
+        applyVkPayload(data);
+      } catch {
+        // Keep current VK state
+      } finally {
+        setVkLoading(false);
+      }
+    },
+    [applyVkPayload],
+  );
+
   const applyStatsPreset = (preset: Exclude<StatsPreset, 'custom'>) => {
     setStatsPreset(preset);
     const range = getPresetRange(preset);
@@ -386,6 +462,7 @@ export function AdminPanelModal({
             adminTokenRef.current,
           );
           void fetchAdminContest(adminTokenRef.current);
+          void fetchAdminVk(adminTokenRef.current);
         }
       })
       .catch(() => {
@@ -399,13 +476,17 @@ export function AdminPanelModal({
     return () => {
       active = false;
     };
-  }, [isOpen, onRefreshOrders, fetchAdminAnalytics, fetchAdminContest]);
+  }, [isOpen, onRefreshOrders, fetchAdminAnalytics, fetchAdminContest, fetchAdminVk]);
 
-  // Keep orders and statistics up to date when viewing Orders, Stats, or Contest tabs
+  // Keep orders and statistics up to date when viewing Orders, Stats, Contest, or VK tabs
   useEffect(() => {
     if (!isOpen || !authenticated) return;
     if (tab === 'contest') {
       void fetchAdminContest(adminTokenRef.current);
+      return;
+    }
+    if (tab === 'vk') {
+      void fetchAdminVk(adminTokenRef.current);
       return;
     }
     if (tab !== 'orders' && tab !== 'stats') return;
@@ -420,7 +501,7 @@ export function AdminPanelModal({
       }
     }, 6000);
     return () => window.clearInterval(timer);
-  }, [isOpen, authenticated, tab, onRefreshOrders, fetchAdminAnalytics, fetchAdminContest]);
+  }, [isOpen, authenticated, tab, onRefreshOrders, fetchAdminAnalytics, fetchAdminContest, fetchAdminVk]);
 
   // Refresh visit analytics immediately when stats date filter changes
   useEffect(() => {
@@ -531,6 +612,7 @@ export function AdminPanelModal({
         onRefreshOrders(nextToken),
         fetchAdminAnalytics(statsRangeRef.current.from, statsRangeRef.current.to, nextToken),
         fetchAdminContest(nextToken),
+        fetchAdminVk(nextToken),
       ]);
     } catch {
       setAuthError('Ошибка соединения с сервером');
@@ -1077,6 +1159,68 @@ export function AdminPanelModal({
     }
   };
 
+  const handleSaveVk = async (
+    nextConfig: VkFeedConfig,
+    opts?: { customMsg?: string; clearToken?: boolean },
+  ) => {
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch('/api/admin/vk', {
+        method: 'PUT',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          ...nextConfig,
+          ...(vkTokenInput.trim() ? { vkServiceToken: vkTokenInput.trim() } : {}),
+          ...(opts?.clearToken ? { clearToken: true } : {}),
+        }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const err = (await res.json()) as { error?: string };
+        throw new Error(err.error || 'Не удалось сохранить настройки ВКонтакте');
+      }
+      const data = (await res.json()) as AdminVkPayload;
+      applyVkPayload(data);
+      setVkTokenInput('');
+      if (onRefreshVk) await onRefreshVk();
+      notify(opts?.customMsg || 'Настройки ленты ВКонтакте сохранены');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка сохранения настроек ВКонтакте');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRefreshVkPostsNow = async () => {
+    setVkLoading(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch('/api/admin/vk/refresh', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) throw new Error('Не удалось обновить посты ВКонтакте');
+      const data = (await res.json()) as AdminVkPayload;
+      applyVkPayload(data);
+      if (onRefreshVk) await onRefreshVk();
+      notify('Посты ВКонтакте обновлены');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка обновления ленты ВК');
+    } finally {
+      setVkLoading(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/80 backdrop-blur-[3px]"
@@ -1281,6 +1425,18 @@ export function AdminPanelModal({
                   {contestDraft?.enabled && (
                     <span className="w-2 h-2 rounded-full bg-emerald-400" title="Конкурс включён" />
                   )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('vk')}
+                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    tab === 'vk'
+                      ? 'border-[#FACC15] text-[#FACC15]'
+                      : 'border-transparent text-white/65 hover:text-white'
+                  }`}
+                >
+                  <Newspaper className="w-4 h-4" />
+                  <span>ВКонтакте</span>
                 </button>
                 <button
                   type="button"
@@ -3128,6 +3284,358 @@ export function AdminPanelModal({
                   ) : (
                     <div className="p-8 text-center text-sm text-white/60 bg-[#171918] border border-white/10 rounded-xl">
                       Не удалось загрузить настройки конкурса.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {tab === 'vk' && (
+                <div className="max-w-3xl space-y-5">
+                  {vkLoading && !vkDraft ? (
+                    <div className="p-8 text-center text-sm text-white/60 bg-[#171918] border border-white/10 rounded-xl">
+                      Загрузка настроек ленты ВКонтакте...
+                    </div>
+                  ) : vkDraft ? (
+                    <>
+                      {/* Toggle Card */}
+                      <div className="bg-[#171918] border border-white/15 rounded-xl p-5">
+                        <div className="flex flex-wrap items-center justify-between gap-4">
+                          <div className="flex items-start gap-3">
+                            <div className="w-10 h-10 rounded-xl bg-[#FACC15]/15 border border-[#FACC15]/40 flex items-center justify-center text-[#FACC15] shrink-0">
+                              <Newspaper className="w-5 h-5" />
+                            </div>
+                            <div>
+                              <h3 className="font-display text-base font-semibold text-white">
+                                Слайдер постов из группы ВКонтакте
+                              </h3>
+                              <p className="text-xs text-white/65 mt-0.5">
+                                Автоматически подгружает свежие публикации с фото и текстом на сайт и открывает их в удобном окне.
+                              </p>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => {
+                              const next = { ...vkDraft, enabled: !vkDraft.enabled };
+                              setVkDraft(next);
+                              void handleSaveVk(next, {
+                                customMsg: next.enabled
+                                  ? 'Блок постов ВКонтакте включён на сайте'
+                                  : 'Блок постов ВКонтакте скрыт с сайта',
+                              });
+                            }}
+                            className={`inline-flex items-center gap-2 px-4 h-10 rounded-lg font-semibold text-xs transition-colors cursor-pointer shrink-0 ${
+                              vkDraft.enabled
+                                ? 'bg-[#FACC15] text-[#0C0D0D]'
+                                : 'bg-white/10 text-white/75 hover:bg-white/15'
+                            }`}
+                          >
+                            <span>{vkDraft.enabled ? 'Лента ВКЛЮЧЕНА' : 'Лента ВЫКЛЮЧЕНА'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Connection & Settings Form */}
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveVk(vkDraft);
+                        }}
+                        className="bg-[#171918] border border-white/15 rounded-xl p-5 space-y-4"
+                      >
+                        <div className="text-sm font-semibold text-[#FACC15] flex items-center gap-2">
+                          <KeyRound className="w-4 h-4" />
+                          <span>Подключение группы и параметры слайдера</span>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Короткое имя или ссылка на группу ВК
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={vkDraft.groupDomain}
+                              onChange={(e) =>
+                                setVkDraft({ ...vkDraft, groupDomain: e.target.value })
+                              }
+                              placeholder="piknik_knd"
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Количество постов в слайдере (2–12)
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="number"
+                                min={2}
+                                max={12}
+                                value={vkDraft.postsCount}
+                                onChange={(e) =>
+                                  setVkDraft({
+                                    ...vkDraft,
+                                    postsCount: Math.max(2, Math.min(12, Number(e.target.value) || 6)),
+                                  })
+                                }
+                                className="w-20 h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                              />
+                              <div className="flex items-center gap-1">
+                                {[3, 4, 6, 9].map((n) => (
+                                  <button
+                                    key={n}
+                                    type="button"
+                                    onClick={() => setVkDraft({ ...vkDraft, postsCount: n })}
+                                    className={`px-2.5 h-9 rounded-lg border text-xs font-semibold cursor-pointer ${
+                                      vkDraft.postsCount === n
+                                        ? 'border-[#FACC15] bg-[#FACC15]/20 text-[#FACC15]'
+                                        : 'border-white/15 bg-[#0C0D0D] text-white/70 hover:text-white'
+                                    }`}
+                                  >
+                                    {n}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-white/75 mb-1.5">
+                            Заголовок раздела на сайте
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={vkDraft.sectionTitle}
+                            onChange={(e) =>
+                              setVkDraft({ ...vkDraft, sectionTitle: e.target.value })
+                            }
+                            placeholder="Новости и акции из нашей группы ВКонтакте"
+                            className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                          />
+                        </div>
+
+                        <div className="space-y-2 pt-1">
+                          <label className="flex items-center gap-2.5 text-xs text-white/85 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={vkDraft.onlyWithPhotos}
+                              onChange={(e) =>
+                                setVkDraft({ ...vkDraft, onlyWithPhotos: e.target.checked })
+                              }
+                              className="w-4 h-4 accent-[#FACC15]"
+                            />
+                            <span>Показывать только посты с фотографиями или видео</span>
+                          </label>
+
+                          <label className="flex items-center gap-2.5 text-xs text-white/85 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={vkDraft.includeReposts}
+                              onChange={(e) =>
+                                setVkDraft({ ...vkDraft, includeReposts: e.target.checked })
+                              }
+                              className="w-4 h-4 accent-[#FACC15]"
+                            />
+                            <span>Включать репосты с других страниц</span>
+                          </label>
+                        </div>
+
+                        {/* Service Token Input */}
+                        <div className="pt-3 border-t border-white/10 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="text-xs font-medium text-white/85">
+                              Сервисный ключ доступа ВКонтакте (хранится только на сервере)
+                            </label>
+                            <span className="text-[11px] text-white/60">
+                              {vkTokenInfo.hasToken
+                                ? `Подключён (${vkTokenInfo.maskedToken}${
+                                    vkTokenInfo.source === 'env' ? ', из .env' : ', сохранён в админке'
+                                  })`
+                                : 'Ключ пока не задан'}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <div className="relative flex-1">
+                              <input
+                                type={showVkTokenInput ? 'text' : 'password'}
+                                value={vkTokenInput}
+                                onChange={(e) => setVkTokenInput(e.target.value)}
+                                placeholder={
+                                  vkTokenInfo.hasToken
+                                    ? 'Оставьте пустым, чтобы сохранить текущий ключ'
+                                    : 'Вставьте сервисный ключ доступа ВК'
+                                }
+                                autoComplete="off"
+                                className="w-full h-10 pl-3 pr-10 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowVkTokenInput((v) => !v)}
+                                aria-label={showVkTokenInput ? 'Скрыть ключ' : 'Показать ключ'}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-white/55 hover:text-white cursor-pointer"
+                              >
+                                {showVkTokenInput ? (
+                                  <EyeOff className="w-4 h-4" />
+                                ) : (
+                                  <Eye className="w-4 h-4" />
+                                )}
+                              </button>
+                            </div>
+
+                            {vkTokenInfo.source === 'saved' && (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() =>
+                                  void handleSaveVk(vkDraft, {
+                                    clearToken: true,
+                                    customMsg: 'Сохранённый ключ ВКонтакте удалён',
+                                  })
+                                }
+                                className="px-3.5 h-10 rounded-lg border border-red-500/35 bg-red-500/10 text-xs font-medium text-red-300 hover:bg-red-500 hover:text-white cursor-pointer shrink-0"
+                              >
+                                Удалить ключ
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {vkMeta.lastError && (
+                          <div className="p-3 rounded-lg border border-red-500/35 bg-red-500/10 text-xs text-red-200">
+                            {vkMeta.lastError}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/10">
+                          <button
+                            type="button"
+                            disabled={vkLoading}
+                            onClick={() => void handleRefreshVkPostsNow()}
+                            className="inline-flex items-center gap-1.5 px-4 h-10 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white/85 hover:border-[#FACC15]/50 hover:text-[#FACC15] cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${vkLoading ? 'animate-spin' : ''}`} />
+                            <span>Обновить посты из ВК</span>
+                          </button>
+
+                          <button
+                            type="submit"
+                            disabled={saving}
+                            className="inline-flex items-center gap-2 px-5 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="w-4 h-4" />
+                            <span>{saving ? 'Сохранение...' : 'Сохранить и обновить'}</span>
+                          </button>
+                        </div>
+                      </form>
+
+                      {/* Loaded Posts Preview & Visibility Control */}
+                      <div className="bg-[#171918] border border-white/15 rounded-xl p-5 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h4 className="text-sm font-semibold text-white">
+                              Загруженные посты ({vkPreviewPosts.length})
+                            </h4>
+                            <p className="text-[11px] text-white/55 mt-0.5">
+                              {vkMeta.groupName} · Можно скрывать отдельные публикации с сайта.
+                            </p>
+                          </div>
+                          <a
+                            href={vkMeta.groupUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-xs text-[#FACC15] hover:underline"
+                          >
+                            <span>Открыть группу</span>
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        </div>
+
+                        {vkPreviewPosts.length === 0 ? (
+                          <div className="p-4 rounded-lg bg-[#0C0D0D] border border-white/10 text-xs text-white/60">
+                            {vkTokenInfo.hasToken
+                              ? 'Нет подходящих постов для отображения по текущим фильтрам.'
+                              : 'Вставьте сервисный ключ доступа ВКонтакте выше и нажмите «Сохранить и обновить».'}
+                          </div>
+                        ) : (
+                          <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
+                            {vkPreviewPosts.slice(0, 15).map((post) => {
+                              const isHidden = vkDraft.hiddenPostIds.includes(post.id);
+                              const thumb = post.photos[0] || post.videoPreview || '';
+                              return (
+                                <div
+                                  key={post.id}
+                                  className={`rounded-lg border p-3 flex items-start justify-between gap-3 text-xs ${
+                                    isHidden
+                                      ? 'border-white/10 bg-[#0C0D0D]/50 opacity-60'
+                                      : 'border-white/10 bg-[#0C0D0D]'
+                                  }`}
+                                >
+                                  <div className="flex items-start gap-3 min-w-0">
+                                    {thumb && (
+                                      <ResilientImage
+                                        src={thumb}
+                                        alt=""
+                                        className="w-14 h-14 rounded-lg object-cover border border-white/10 shrink-0"
+                                      />
+                                    )}
+                                    <div className="min-w-0 space-y-1">
+                                      <div className="text-[11px] text-white/50 tabular-nums">
+                                        {new Intl.DateTimeFormat('ru-RU', {
+                                          day: 'numeric',
+                                          month: 'short',
+                                          hour: '2-digit',
+                                          minute: '2-digit',
+                                        }).format(new Date(post.date * 1000))}
+                                        {post.isPinned ? ' · Закреплён' : ''}
+                                        {post.photos.length > 0 ? ` · ${post.photos.length} фото` : ''}
+                                      </div>
+                                      <p className="text-white/85 line-clamp-2 leading-relaxed">
+                                        {post.text || '(Без текста)'}
+                                      </p>
+                                    </div>
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => {
+                                      const nextHidden = isHidden
+                                        ? vkDraft.hiddenPostIds.filter((id) => id !== post.id)
+                                        : [...vkDraft.hiddenPostIds, post.id];
+                                      const nextCfg = { ...vkDraft, hiddenPostIds: nextHidden };
+                                      setVkDraft(nextCfg);
+                                      void handleSaveVk(nextCfg, {
+                                        customMsg: isHidden
+                                          ? 'Пост снова отображается на сайте'
+                                          : 'Пост скрыт с сайта',
+                                      });
+                                    }}
+                                    className={`px-3 h-8 rounded-lg border text-[11px] font-medium shrink-0 cursor-pointer ${
+                                      isHidden
+                                        ? 'border-[#FACC15]/40 bg-[#FACC15]/10 text-[#FACC15]'
+                                        : 'border-white/15 bg-[#171918] text-white/75 hover:text-white'
+                                    }`}
+                                  >
+                                    {isHidden ? 'Показать' : 'Скрыть'}
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="p-8 text-center text-sm text-white/60 bg-[#171918] border border-white/10 rounded-xl">
+                      Не удалось загрузить настройки ВКонтакте.
                     </div>
                   )}
                 </div>

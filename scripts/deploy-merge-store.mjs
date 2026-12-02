@@ -167,6 +167,7 @@ if (liveStore) {
     orders: Array.isArray(liveStore.orders) ? liveStore.orders : [],
     ...(liveStore.settings ? { settings: liveStore.settings } : {}),
     ...(liveStore.contest ? { contest: liveStore.contest } : {}),
+    ...(liveStore.vkFeed ? { vkFeed: liveStore.vkFeed } : {}),
     phoneToTelegramChat: liveStore.phoneToTelegramChat || {},
     phoneToMaxChat: liveStore.phoneToMaxChat || {},
     ...(typeof liveStore.telegramUpdateOffset === 'number'

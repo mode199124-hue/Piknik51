@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Phone, ShoppingBag } from 'lucide-react';
+import { Check, Copy, Menu, Phone, ShoppingBag, X } from 'lucide-react';
 import { STORE_INFO, formatPrice } from '../types/store';
 
 interface HeaderProps {
@@ -25,19 +25,28 @@ export function Header({
   onOpenPwa,
 }: HeaderProps) {
   const [phoneOpen, setPhoneOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [copiedPhone, setCopiedPhone] = useState(false);
   const phoneMenuRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
-    if (!phoneOpen) return;
+    if (!phoneOpen && !mobileMenuOpen) return;
 
     const handlePointerDown = (event: MouseEvent) => {
-      if (phoneMenuRef.current && !phoneMenuRef.current.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (phoneOpen && phoneMenuRef.current && !phoneMenuRef.current.contains(target)) {
         setPhoneOpen(false);
+      }
+      if (mobileMenuOpen && headerRef.current && !headerRef.current.contains(target)) {
+        setMobileMenuOpen(false);
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setPhoneOpen(false);
+      if (event.key === 'Escape') {
+        setPhoneOpen(false);
+        setMobileMenuOpen(false);
+      }
     };
 
     document.addEventListener('mousedown', handlePointerDown);
@@ -46,7 +55,7 @@ export function Header({
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [phoneOpen]);
+  }, [phoneOpen, mobileMenuOpen]);
 
   const handleCopyPhone = async () => {
     try {
@@ -59,18 +68,38 @@ export function Header({
   };
 
   return (
-    <header className="sticky top-0 z-40 bg-[#0C0D0D]/95 backdrop-blur-md border-b border-white/10">
-      {/* Single slimmer primary navigation bar on desktop */}
-      <div className="max-w-[1200px] mx-auto px-3 sm:px-6 lg:px-8 h-12 md:h-[52px] flex items-center justify-between gap-3 md:gap-6">
-        {/* Zone 1: Brand wordmark */}
-        <a
-          href="#top"
-          className="inline-flex items-baseline gap-2.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] rounded"
-        >
-          <span className="font-display text-xl sm:text-2xl font-bold tracking-tight text-[#FACC15]">
-            {STORE_INFO.brand}
-          </span>
-        </a>
+    <header
+      ref={headerRef}
+      className="sticky top-0 z-40 bg-[#0C0D0D]/95 backdrop-blur-md border-b border-white/10"
+    >
+      {/* Single slimmer primary navigation bar across mobile & desktop */}
+      <div className="max-w-[1200px] mx-auto px-3 sm:px-6 lg:px-8 h-11 md:h-[52px] flex items-center justify-between gap-2 md:gap-6">
+        {/* Zone 1: Compact mobile menu trigger + Brand wordmark */}
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((prev) => !prev)}
+            aria-expanded={mobileMenuOpen}
+            aria-label={mobileMenuOpen ? 'Закрыть меню' : 'Открыть меню'}
+            className={`md:hidden inline-flex items-center justify-center w-8 h-8 rounded-lg border transition-colors cursor-pointer shrink-0 ${
+              mobileMenuOpen
+                ? 'border-[#FACC15] bg-[#1f2220] text-[#FACC15]'
+                : 'border-white/15 bg-[#171918] text-white/85 hover:text-[#FACC15] hover:border-[#FACC15]/50'
+            }`}
+          >
+            {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+          </button>
+
+          <a
+            href="#top"
+            onClick={() => setMobileMenuOpen(false)}
+            className="inline-flex items-baseline whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] rounded"
+          >
+            <span className="font-display text-lg sm:text-2xl font-bold tracking-tight text-[#FACC15]">
+              {STORE_INFO.brand}
+            </span>
+          </a>
+        </div>
 
         {/* Zone 2: Unified desktop navigation links */}
         <nav
@@ -111,12 +140,15 @@ export function Header({
         </nav>
 
         {/* Zone 3: Orders badge (mobile), Phone trigger & Cart CTA */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {activeTrackedCount > 0 && (
             <button
               type="button"
-              onClick={onOpenHistory}
-              className="md:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer hover:border-[#FACC15]/50 transition-colors"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                onOpenHistory();
+              }}
+              className="md:hidden inline-flex items-center gap-1 px-2 h-8 rounded-lg border border-white/15 bg-[#171918] text-[11px] font-medium text-white whitespace-nowrap shrink-0 cursor-pointer hover:border-[#FACC15]/50 transition-colors"
             >
               <span>Заказы</span>
               <span className="inline-flex items-center justify-center min-w-[16px] h-[16px] px-1 rounded-full bg-[#FACC15] text-[#0C0D0D] text-[10px] font-bold tabular-nums">
@@ -130,9 +162,9 @@ export function Header({
             href={STORE_INFO.phoneHref}
             aria-label={`Позвонить ${STORE_INFO.phone}`}
             title={`Позвонить ${STORE_INFO.phone}`}
-            className="md:hidden inline-flex items-center justify-center w-9 h-9 rounded-lg border border-white/15 bg-[#171918] text-[#FACC15] hover:border-[#FACC15]/60 active:scale-[0.98] transition-all shrink-0"
+            className="md:hidden inline-flex items-center justify-center w-8 h-8 rounded-lg border border-white/15 bg-[#171918] text-[#FACC15] hover:border-[#FACC15]/60 active:scale-[0.98] transition-all shrink-0"
           >
-            <Phone className="w-4 h-4" strokeWidth={2} />
+            <Phone className="w-3.5 h-3.5" strokeWidth={2} />
           </a>
 
           {/* Desktop/PC: phone icon shows store phone number on click or hover */}
@@ -196,11 +228,14 @@ export function Header({
 
           <button
             type="button"
-            onClick={onOpenCart}
-            className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-1.5 min-h-[36px] rounded-lg bg-[#FACC15] text-[#0C0D0D] text-xs sm:text-sm font-semibold hover:bg-[#EAB308] active:scale-[0.98] transition-all duration-150 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0C0D0D] cursor-pointer"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              onOpenCart();
+            }}
+            className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 h-8 md:min-h-[36px] rounded-lg bg-[#FACC15] text-[#0C0D0D] text-xs sm:text-sm font-semibold hover:bg-[#EAB308] active:scale-[0.98] transition-all duration-150 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0C0D0D] cursor-pointer"
           >
-            <ShoppingBag className="w-4 h-4 text-[#0C0D0D] shrink-0" strokeWidth={2} />
-            <span>Корзина</span>
+            <ShoppingBag className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#0C0D0D] shrink-0" strokeWidth={2} />
+            <span className={totalItems > 0 ? 'hidden min-[380px]:inline' : ''}>Корзина</span>
             {totalItems > 0 && (
               <span className="tabular-nums text-[11px] sm:text-xs font-semibold bg-[#0C0D0D] text-[#FACC15] px-1.5 sm:px-2 py-0.5 rounded">
                 {formatPrice(subtotal)}
@@ -210,33 +245,59 @@ export function Header({
         </div>
       </div>
 
-      {/* Slim mobile unified navigation strip */}
-      <nav
-        aria-label="Мобильная навигация"
-        className="md:hidden border-t border-white/10 bg-[#0C0D0D]/95"
-      >
-        <div className="max-w-[1200px] mx-auto px-3 h-8 flex items-center gap-4 overflow-x-auto text-xs font-medium text-white/85">
-          <a href="#catalog" className={NAV_LINK_CLASS}>
-            Каталог
-          </a>
-          <a href="#delivery" className={NAV_LINK_CLASS}>
-            Доставка
-          </a>
-          <a
-            href={STORE_INFO.partnerUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={NAV_LINK_CLASS}
-          >
-            Хот-доги, шаверма
-          </a>
-          {!isPwaInstalled && (
-            <button type="button" onClick={onOpenPwa} className={NAV_LINK_CLASS}>
-              Приложение
-            </button>
-          )}
-        </div>
-      </nav>
+      {/* Expandable mobile navigation drawer (opens only on tap, keeps bar slim) */}
+      {mobileMenuOpen && (
+        <nav
+          aria-label="Мобильная навигация"
+          className="md:hidden border-t border-white/10 bg-[#0C0D0D] px-3 py-2.5 shadow-xl"
+        >
+          <div className="flex flex-col gap-1 text-sm font-medium text-white/90">
+            <a
+              href="#catalog"
+              onClick={() => setMobileMenuOpen(false)}
+              className="flex items-center justify-between px-3 min-h-[42px] rounded-lg hover:bg-[#171918] hover:text-[#FACC15] transition-colors"
+            >
+              <span>Каталог товаров</span>
+            </a>
+            <a
+              href="#delivery"
+              onClick={() => setMobileMenuOpen(false)}
+              className="flex items-center justify-between px-3 min-h-[42px] rounded-lg hover:bg-[#171918] hover:text-[#FACC15] transition-colors"
+            >
+              <span>Доставка и оплата</span>
+            </a>
+            <a
+              href={STORE_INFO.partnerUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => setMobileMenuOpen(false)}
+              className="flex items-center justify-between px-3 min-h-[42px] rounded-lg hover:bg-[#171918] hover:text-[#FACC15] transition-colors"
+            >
+              <span>Хот-доги, шаверма</span>
+            </a>
+            {!isPwaInstalled && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  onOpenPwa();
+                }}
+                className="flex items-center justify-between px-3 min-h-[42px] rounded-lg text-left hover:bg-[#171918] hover:text-[#FACC15] transition-colors cursor-pointer"
+              >
+                <span>Установить приложение</span>
+              </button>
+            )}
+            <a
+              href={STORE_INFO.phoneHref}
+              onClick={() => setMobileMenuOpen(false)}
+              className="mt-1 pt-2 border-t border-white/10 flex items-center justify-between px-3 min-h-[40px] text-xs text-white/65 hover:text-[#FACC15]"
+            >
+              <span>{STORE_INFO.hours}</span>
+              <span className="font-semibold text-[#FACC15] tabular-nums">{STORE_INFO.phone}</span>
+            </a>
+          </div>
+        </nav>
+      )}
     </header>
   );
 }

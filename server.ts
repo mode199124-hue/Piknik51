@@ -134,6 +134,7 @@ interface AuthConfig {
   sessionSecret: string;
   passwordSalt?: string;
   passwordHash?: string;
+  vkServiceToken?: string;
 }
 
 function loadAuthConfig(): AuthConfig {
@@ -145,6 +146,7 @@ function loadAuthConfig(): AuthConfig {
           sessionSecret: parsed.sessionSecret,
           passwordSalt: parsed.passwordSalt,
           passwordHash: parsed.passwordHash,
+          vkServiceToken: typeof parsed.vkServiceToken === 'string' ? parsed.vkServiceToken : undefined,
         };
       }
     } catch {
@@ -380,12 +382,40 @@ export interface ContestConfigRecord {
   drawHistory?: ContestDrawHistoryRecord[];
 }
 
+export interface VkFeedConfigRecord {
+  enabled: boolean;
+  groupDomain: string;
+  sectionTitle: string;
+  postsCount: number;
+  includeReposts: boolean;
+  onlyWithPhotos: boolean;
+  hiddenPostIds: string[];
+}
+
+export interface VkPostRecord {
+  id: string;
+  postId: number;
+  ownerId: number;
+  date: number;
+  text: string;
+  isPinned?: boolean;
+  isRepost?: boolean;
+  url: string;
+  photos: string[];
+  hasVideo?: boolean;
+  videoPreview?: string;
+  likesCount?: number;
+  viewsCount?: number;
+  repostsCount?: number;
+}
+
 interface StoreDatabase {
   categories: CategoryRecord[];
   products: ProductRecord[];
   orders: OrderRecord[];
   settings?: StoreSettingsRecord;
   contest?: ContestConfigRecord;
+  vkFeed?: VkFeedConfigRecord;
   telegramUpdateOffset?: number;
   lastDailyReportDate?: string;
   phoneToTelegramChat?: Record<string, string>;
@@ -527,6 +557,55 @@ function normalizeSettings(raw?: Partial<StoreSettingsRecord>): StoreSettingsRec
   };
 }
 
+function normalizeVkGroupDomain(raw: unknown): string {
+  if (typeof raw !== 'string') return 'piknik_knd';
+  let candidate = raw.trim();
+  if (!candidate) return 'piknik_knd';
+  if (/^https?:\/\//i.test(candidate) || candidate.toLowerCase().startsWith('vk.com/') || candidate.toLowerCase().startsWith('vk.ru/')) {
+    try {
+      const normalizedUrl = /^https?:\/\//i.test(candidate) ? candidate : `https://${candidate}`;
+      const u = new URL(normalizedUrl);
+      candidate = u.pathname.replace(/^\/+/, '').split('/')[0] || '';
+    } catch {
+      candidate = candidate.replace(/^https?:\/\/(vk\.com|vk\.ru)\//i, '').split(/[/?#]/)[0];
+    }
+  }
+  candidate = candidate.replace(/^@/, '').trim();
+  if (/^[a-zA-Z0-9_.]{2,64}$/.test(candidate)) {
+    return candidate;
+  }
+  return 'piknik_knd';
+}
+
+function normalizeVkFeedConfig(raw?: Partial<VkFeedConfigRecord>): VkFeedConfigRecord {
+  const postsCount =
+    typeof raw?.postsCount === 'number' && Number.isFinite(raw.postsCount)
+      ? Math.min(12, Math.max(2, Math.round(raw.postsCount)))
+      : 6;
+  const hiddenPostIds = Array.isArray(raw?.hiddenPostIds)
+    ? Array.from(
+        new Set(
+          raw.hiddenPostIds
+            .filter((id): id is string => typeof id === 'string' && /^-?\d+_\d+$/.test(id.trim()))
+            .map((id) => id.trim()),
+        ),
+      ).slice(0, 100)
+    : [];
+
+  return {
+    enabled: raw?.enabled !== false,
+    groupDomain: normalizeVkGroupDomain(raw?.groupDomain),
+    sectionTitle:
+      typeof raw?.sectionTitle === 'string' && raw.sectionTitle.trim()
+        ? raw.sectionTitle.trim().slice(0, 120)
+        : 'Новости и акции из нашей группы ВКонтакте',
+    postsCount,
+    includeReposts: raw?.includeReposts === true,
+    onlyWithPhotos: raw?.onlyWithPhotos === true,
+    hiddenPostIds,
+  };
+}
+
 function loadStore(): StoreDatabase {
   if (fs.existsSync(STORE_PATH)) {
     try {
@@ -542,6 +621,7 @@ function loadStore(): StoreDatabase {
           orders: Array.isArray(parsed.orders) ? parsed.orders : [],
           settings: normalizeSettings(parsed.settings),
           contest: normalizeContestConfig(parsed.contest),
+          vkFeed: normalizeVkFeedConfig(parsed.vkFeed),
           phoneToTelegramChat: parsed.phoneToTelegramChat || {},
           phoneToMaxChat: parsed.phoneToMaxChat || {},
           visitAnalytics: parsed.visitAnalytics && typeof parsed.visitAnalytics === 'object' ? parsed.visitAnalytics : {},
@@ -568,6 +648,7 @@ function loadStore(): StoreDatabase {
       orders: seed.orders || [],
       settings: normalizeSettings(seed.settings),
       contest: normalizeContestConfig(seed.contest),
+      vkFeed: normalizeVkFeedConfig(seed.vkFeed),
       phoneToTelegramChat: {},
       phoneToMaxChat: {},
     };
@@ -581,6 +662,7 @@ function loadStore(): StoreDatabase {
     orders: [],
     settings: { ...DEFAULT_SETTINGS },
     contest: normalizeContestConfig(),
+    vkFeed: normalizeVkFeedConfig(),
     phoneToTelegramChat: {},
     phoneToMaxChat: {},
   };
@@ -2651,6 +2733,426 @@ async function startServer() {
     }
     const sentTo = await sendTelegramContestDrawReport(current.lastDraw);
     res.json({ ok: sentTo > 0, sentTo });
+  });
+
+  // VK Community Wall Feed (server-side cached integration)
+  const VK_CACHE_TTL_MS = 10 * 60 * 1000;
+  interface VkFeedCacheEntry {
+    cacheKey: string;
+    fetchedAt: number;
+    groupName: string;
+    groupAvatar?: string;
+    groupUrl: string;
+    rawPosts: VkPostRecord[];
+    lastError?: string;
+  }
+  let vkFeedCache: VkFeedCacheEntry | null = null;
+  let vkFetchInFlight: Promise<VkFeedCacheEntry> | null = null;
+
+  function getVkServiceTokenInfo(): {
+    token: string;
+    source: 'env' | 'saved' | 'none';
+    maskedToken: string;
+  } {
+    const envToken = process.env.VK_SERVICE_TOKEN?.trim() || '';
+    const auth = loadAuthConfig();
+    const savedToken = auth.vkServiceToken?.trim() || '';
+    const token = envToken || savedToken;
+    const source: 'env' | 'saved' | 'none' = envToken ? 'env' : savedToken ? 'saved' : 'none';
+    const maskedToken =
+      token.length >= 10
+        ? `${token.slice(0, 4)}••••${token.slice(-4)}`
+        : token
+          ? '••••'
+          : '';
+    return { token, source, maskedToken };
+  }
+
+  function safeHttpsImageUrl(raw: unknown): string | undefined {
+    if (typeof raw !== 'string' || !raw.trim()) return undefined;
+    try {
+      const u = new URL(raw.trim());
+      if (u.protocol === 'https:') return u.toString();
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  function pickLargestVkImage(
+    items: Array<{ url?: string; width?: number; height?: number; type?: string }> | undefined,
+  ): string | undefined {
+    if (!Array.isArray(items) || items.length === 0) return undefined;
+    const priority: Record<string, number> = { w: 9, z: 8, y: 7, r: 6, q: 5, p: 4, x: 3, m: 2, s: 1 };
+    const sorted = [...items].sort((a, b) => {
+      const areaA = (Number(a.width) || 0) * (Number(a.height) || 0);
+      const areaB = (Number(b.width) || 0) * (Number(b.height) || 0);
+      if (areaA !== areaB) return areaB - areaA;
+      return (priority[b.type || ''] || 0) - (priority[a.type || ''] || 0);
+    });
+    for (const candidate of sorted) {
+      const safe = safeHttpsImageUrl(candidate.url);
+      if (safe) return safe;
+    }
+    return undefined;
+  }
+
+  function extractVkAttachments(
+    attachments: Array<Record<string, any>> | undefined,
+  ): { photos: string[]; hasVideo: boolean; videoPreview?: string } {
+    const photos: string[] = [];
+    let hasVideo = false;
+    let videoPreview: string | undefined;
+    let linkPreview: string | undefined;
+
+    if (!Array.isArray(attachments)) {
+      return { photos, hasVideo };
+    }
+
+    for (const att of attachments) {
+      if (!att || typeof att !== 'object') continue;
+      if (att.type === 'photo' && att.photo) {
+        const best =
+          pickLargestVkImage(att.photo.sizes) ||
+          safeHttpsImageUrl(att.photo.orig_photo?.url);
+        if (best && !photos.includes(best)) {
+          photos.push(best);
+        }
+      } else if (att.type === 'video' && att.video) {
+        hasVideo = true;
+        if (!videoPreview) {
+          videoPreview =
+            pickLargestVkImage(att.video.image) ||
+            pickLargestVkImage(att.video.first_frame);
+        }
+      } else if (att.type === 'link' && att.link?.photo?.sizes) {
+        if (!linkPreview) {
+          linkPreview = pickLargestVkImage(att.link.photo.sizes);
+        }
+      }
+    }
+
+    if (photos.length === 0 && !videoPreview && linkPreview) {
+      photos.push(linkPreview);
+    }
+
+    return {
+      photos,
+      hasVideo,
+      ...(videoPreview ? { videoPreview } : {}),
+    };
+  }
+
+  async function fetchVkWallPosts(
+    cfg: VkFeedConfigRecord,
+    forceRefresh = false,
+  ): Promise<VkFeedCacheEntry> {
+    const { token } = getVkServiceTokenInfo();
+    const fallbackGroupUrl = `https://vk.com/${cfg.groupDomain}`;
+    const cacheKey = `${cfg.groupDomain}:${token ? crypto.createHash('sha256').update(token).digest('hex').slice(0, 12) : 'none'}`;
+
+    if (
+      !forceRefresh &&
+      vkFeedCache &&
+      vkFeedCache.cacheKey === cacheKey &&
+      Date.now() - vkFeedCache.fetchedAt < VK_CACHE_TTL_MS
+    ) {
+      return vkFeedCache;
+    }
+
+    if (!token) {
+      const emptyEntry: VkFeedCacheEntry = {
+        cacheKey,
+        fetchedAt: Date.now(),
+        groupName: 'ПИКНИК · ВКонтакте',
+        groupUrl: fallbackGroupUrl,
+        rawPosts: [],
+        lastError: 'Не задан сервисный ключ доступа ВКонтакте',
+      };
+      vkFeedCache = emptyEntry;
+      return emptyEntry;
+    }
+
+    if (!forceRefresh && vkFetchInFlight) {
+      return vkFetchInFlight;
+    }
+
+    const runFetch = async (): Promise<VkFeedCacheEntry> => {
+      try {
+        const params = new URLSearchParams();
+        const clubMatch = cfg.groupDomain.match(/^(?:club|public)(-?\d+)$/i);
+        if (clubMatch) {
+          params.set('owner_id', `-${Math.abs(Number(clubMatch[1]))}`);
+        } else if (/^-?\d+$/.test(cfg.groupDomain)) {
+          params.set('owner_id', `-${Math.abs(Number(cfg.groupDomain))}`);
+        } else {
+          params.set('domain', cfg.groupDomain);
+        }
+        params.set('count', '25');
+        params.set('extended', '1');
+        params.set('filter', 'owner');
+        params.set('v', '5.199');
+        params.set('access_token', token);
+
+        const resp = await fetch('https://api.vk.com/method/wall.get', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: params.toString(),
+          signal: AbortSignal.timeout(10000),
+        });
+
+        const data = (await resp.json()) as {
+          response?: {
+            items?: Array<Record<string, any>>;
+            groups?: Array<Record<string, any>>;
+          };
+          error?: { error_code?: number; error_msg?: string };
+        };
+
+        if (!resp.ok || data.error || !data.response) {
+          const errMsg = data.error?.error_msg
+            ? `Ошибка VK API (${data.error.error_code || resp.status}): ${data.error.error_msg}`
+            : `Ошибка соединения с VK API (${resp.status})`;
+          if (vkFeedCache && vkFeedCache.cacheKey === cacheKey && vkFeedCache.rawPosts.length > 0) {
+            return { ...vkFeedCache, fetchedAt: Date.now(), lastError: errMsg };
+          }
+          const failedEntry: VkFeedCacheEntry = {
+            cacheKey,
+            fetchedAt: Date.now(),
+            groupName: 'ПИКНИК · ВКонтакте',
+            groupUrl: fallbackGroupUrl,
+            rawPosts: [],
+            lastError: errMsg,
+          };
+          vkFeedCache = failedEntry;
+          return failedEntry;
+        }
+
+        const primaryGroup = Array.isArray(data.response.groups)
+          ? data.response.groups.find(
+              (g) =>
+                typeof g?.screen_name === 'string' &&
+                g.screen_name.toLowerCase() === cfg.groupDomain.toLowerCase(),
+            ) || data.response.groups[0]
+          : undefined;
+
+        const groupName =
+          typeof primaryGroup?.name === 'string' && primaryGroup.name.trim()
+            ? primaryGroup.name.trim()
+            : 'ПИКНИК · ВКонтакте';
+        const groupAvatar =
+          safeHttpsImageUrl(primaryGroup?.photo_200) ||
+          safeHttpsImageUrl(primaryGroup?.photo_100) ||
+          safeHttpsImageUrl(primaryGroup?.photo_50);
+        const resolvedDomain =
+          typeof primaryGroup?.screen_name === 'string' && primaryGroup.screen_name.trim()
+            ? primaryGroup.screen_name.trim()
+            : cfg.groupDomain;
+        const groupUrl = `https://vk.com/${resolvedDomain}`;
+
+        const items = Array.isArray(data.response.items) ? data.response.items : [];
+        const rawPosts: VkPostRecord[] = [];
+
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          if (Number(item.marked_as_ads) === 1) continue;
+
+          const ownerId = Number(item.owner_id);
+          const postId = Number(item.id);
+          if (!Number.isFinite(ownerId) || !Number.isFinite(postId)) continue;
+
+          const isRepost = Array.isArray(item.copy_history) && item.copy_history.length > 0;
+          const repostOriginal = isRepost ? item.copy_history[0] : null;
+          const ownText = typeof item.text === 'string' ? item.text.trim() : '';
+          const repostText =
+            repostOriginal && typeof repostOriginal.text === 'string'
+              ? repostOriginal.text.trim()
+              : '';
+          const combinedText = [ownText, repostText].filter(Boolean).join('\n\n');
+
+          const ownMedia = extractVkAttachments(item.attachments);
+          const repostMedia = repostOriginal
+            ? extractVkAttachments(repostOriginal.attachments)
+            : { photos: [], hasVideo: false };
+
+          const photos = ownMedia.photos.length > 0 ? ownMedia.photos : repostMedia.photos;
+          const hasVideo = ownMedia.hasVideo || repostMedia.hasVideo;
+          const videoPreview = ownMedia.videoPreview || repostMedia.videoPreview;
+
+          if (!combinedText && photos.length === 0 && !videoPreview) continue;
+
+          rawPosts.push({
+            id: `${ownerId}_${postId}`,
+            postId,
+            ownerId,
+            date: Number(item.date) || Math.floor(Date.now() / 1000),
+            text: combinedText,
+            isPinned: Number(item.is_pinned) === 1,
+            isRepost,
+            url: `https://vk.com/wall${ownerId}_${postId}`,
+            photos,
+            ...(hasVideo ? { hasVideo: true } : {}),
+            ...(videoPreview ? { videoPreview } : {}),
+            ...(typeof item.likes?.count === 'number' ? { likesCount: item.likes.count } : {}),
+            ...(typeof item.views?.count === 'number' ? { viewsCount: item.views.count } : {}),
+            ...(typeof item.reposts?.count === 'number' ? { repostsCount: item.reposts.count } : {}),
+          });
+        }
+
+        const entry: VkFeedCacheEntry = {
+          cacheKey,
+          fetchedAt: Date.now(),
+          groupName,
+          ...(groupAvatar ? { groupAvatar } : {}),
+          groupUrl,
+          rawPosts,
+        };
+        vkFeedCache = entry;
+        return entry;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Сетевая ошибка при обращении к VK API';
+        if (vkFeedCache && vkFeedCache.cacheKey === cacheKey && vkFeedCache.rawPosts.length > 0) {
+          return { ...vkFeedCache, fetchedAt: Date.now(), lastError: msg };
+        }
+        return {
+          cacheKey,
+          fetchedAt: Date.now(),
+          groupName: 'ПИКНИК · ВКонтакте',
+          groupUrl: fallbackGroupUrl,
+          rawPosts: [],
+          lastError: msg,
+        };
+      } finally {
+        vkFetchInFlight = null;
+      }
+    };
+
+    const promise = runFetch();
+    if (!forceRefresh) {
+      vkFetchInFlight = promise;
+    }
+    return promise;
+  }
+
+  function filterVkPostsForStorefront(
+    rawPosts: VkPostRecord[],
+    cfg: VkFeedConfigRecord,
+  ): VkPostRecord[] {
+    const hiddenSet = new Set(cfg.hiddenPostIds);
+    return rawPosts
+      .filter((post) => {
+        if (hiddenSet.has(post.id)) return false;
+        if (!cfg.includeReposts && post.isRepost) return false;
+        if (cfg.onlyWithPhotos && post.photos.length === 0 && !post.videoPreview) return false;
+        return true;
+      })
+      .slice(0, cfg.postsCount);
+  }
+
+  async function buildAdminVkPayload(forceRefresh = false) {
+    const db = loadStore();
+    const config = normalizeVkFeedConfig(db.vkFeed);
+    const tokenInfo = getVkServiceTokenInfo();
+    const cache = await fetchVkWallPosts(config, forceRefresh);
+    const previewPosts = cache.rawPosts.filter((post) => {
+      if (!config.includeReposts && post.isRepost) return false;
+      if (config.onlyWithPhotos && post.photos.length === 0 && !post.videoPreview) return false;
+      return true;
+    });
+    return {
+      config,
+      tokenInfo: {
+        hasToken: Boolean(tokenInfo.token),
+        maskedToken: tokenInfo.maskedToken,
+        source: tokenInfo.source,
+      },
+      groupName: cache.groupName,
+      groupAvatar: cache.groupAvatar,
+      groupUrl: cache.groupUrl,
+      previewPosts,
+      updatedAt: new Date(cache.fetchedAt).toISOString(),
+      ...(cache.lastError ? { lastError: cache.lastError } : {}),
+    };
+  }
+
+  app.get('/api/vk/posts', async (_req, res) => {
+    const db = loadStore();
+    const config = normalizeVkFeedConfig(db.vkFeed);
+    const tokenInfo = getVkServiceTokenInfo();
+
+    if (!config.enabled || !tokenInfo.token) {
+      res.json({
+        enabled: config.enabled,
+        configured: Boolean(tokenInfo.token),
+        groupDomain: config.groupDomain,
+        groupName: 'ПИКНИК · ВКонтакте',
+        groupUrl: `https://vk.com/${config.groupDomain}`,
+        sectionTitle: config.sectionTitle,
+        posts: [],
+      });
+      return;
+    }
+
+    const cache = await fetchVkWallPosts(config, false);
+    const posts = filterVkPostsForStorefront(cache.rawPosts, config);
+
+    res.json({
+      enabled: config.enabled,
+      configured: true,
+      groupDomain: config.groupDomain,
+      groupName: cache.groupName,
+      ...(cache.groupAvatar ? { groupAvatar: cache.groupAvatar } : {}),
+      groupUrl: cache.groupUrl,
+      sectionTitle: config.sectionTitle,
+      posts,
+      updatedAt: new Date(cache.fetchedAt).toISOString(),
+    });
+  });
+
+  app.get('/api/admin/vk', requireAdmin, async (_req, res) => {
+    res.json(await buildAdminVkPayload(false));
+  });
+
+  app.put('/api/admin/vk', requireAdmin, async (req, res) => {
+    const db = loadStore();
+    const current = normalizeVkFeedConfig(db.vkFeed);
+    const body = (req.body || {}) as Partial<VkFeedConfigRecord> & {
+      vkServiceToken?: string;
+      clearToken?: boolean;
+    };
+
+    const nextConfig = normalizeVkFeedConfig({
+      ...current,
+      ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+      ...(typeof body.groupDomain === 'string' ? { groupDomain: body.groupDomain } : {}),
+      ...(typeof body.sectionTitle === 'string' ? { sectionTitle: body.sectionTitle } : {}),
+      ...(typeof body.postsCount === 'number' ? { postsCount: body.postsCount } : {}),
+      ...(typeof body.includeReposts === 'boolean' ? { includeReposts: body.includeReposts } : {}),
+      ...(typeof body.onlyWithPhotos === 'boolean' ? { onlyWithPhotos: body.onlyWithPhotos } : {}),
+      ...(Array.isArray(body.hiddenPostIds) ? { hiddenPostIds: body.hiddenPostIds } : {}),
+    });
+
+    if (body.clearToken === true) {
+      const auth = loadAuthConfig();
+      delete auth.vkServiceToken;
+      saveAuthConfig(auth);
+      vkFeedCache = null;
+    } else if (typeof body.vkServiceToken === 'string' && body.vkServiceToken.trim()) {
+      const cleanToken = body.vkServiceToken.trim().slice(0, 512);
+      const auth = loadAuthConfig();
+      auth.vkServiceToken = cleanToken;
+      saveAuthConfig(auth);
+      vkFeedCache = null;
+    }
+
+    db.vkFeed = nextConfig;
+    saveStore(db);
+    res.json(await buildAdminVkPayload(true));
+  });
+
+  app.post('/api/admin/vk/refresh', requireAdmin, async (_req, res) => {
+    vkFeedCache = null;
+    res.json(await buildAdminVkPayload(true));
   });
 
   // Admin authentication endpoints

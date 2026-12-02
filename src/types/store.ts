@@ -214,6 +214,45 @@ export interface ContestConfig {
   drawHistory?: ContestDrawHistory[];
 }
 
+export interface VkPostItem {
+  id: string;
+  postId: number;
+  ownerId: number;
+  date: number;
+  text: string;
+  isPinned?: boolean;
+  isRepost?: boolean;
+  url: string;
+  photos: string[];
+  hasVideo?: boolean;
+  videoPreview?: string;
+  likesCount?: number;
+  viewsCount?: number;
+  repostsCount?: number;
+}
+
+export interface VkFeedConfig {
+  enabled: boolean;
+  groupDomain: string;
+  sectionTitle: string;
+  postsCount: number;
+  includeReposts: boolean;
+  onlyWithPhotos: boolean;
+  hiddenPostIds: string[];
+}
+
+export interface VkFeedResponse {
+  enabled: boolean;
+  configured: boolean;
+  groupDomain: string;
+  groupName: string;
+  groupAvatar?: string;
+  groupUrl: string;
+  sectionTitle: string;
+  posts: VkPostItem[];
+  updatedAt?: string;
+}
+
 export interface DailyVisitStats {
   dateIso: string;
   views: number;

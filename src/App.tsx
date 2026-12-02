@@ -8,6 +8,7 @@ import {
   Product,
   ProductVariant,
   StoreSettings,
+  VkFeedResponse,
   getCartItemUnitPrice,
   getInitialOrderWeight,
 } from './types/store';
@@ -15,6 +16,7 @@ import { ChevronRight, ExternalLink, Trophy } from 'lucide-react';
 import { Header } from './components/Header';
 import { HeroCategorySlider } from './components/HeroCategorySlider';
 import { CatalogSection } from './components/CatalogSection';
+import { VkFeedSection } from './components/VkFeedSection';
 import { DeliverySection } from './components/DeliverySection';
 import { Footer } from './components/Footer';
 import { ProductModal } from './components/ProductModal';
@@ -57,6 +59,7 @@ export default function App() {
   const [products, setProducts] = useState<Product[]>([]);
   const [settings, setSettings] = useState<StoreSettings>(DEFAULT_STORE_SETTINGS);
   const [contest, setContest] = useState<ContestConfig | null>(null);
+  const [vkFeed, setVkFeed] = useState<VkFeedResponse | null>(null);
   const [myOrders, setMyOrders] = useState<Order[]>([]);
   const [adminOrders, setAdminOrders] = useState<Order[]>([]);
   const [activeCategory, setActiveCategory] = useState<string>('all');
@@ -266,10 +269,22 @@ export default function App() {
     }
   }, [adminToken]);
 
+  const refreshVkFeed = useCallback(async () => {
+    try {
+      const res = await fetch('/api/vk/posts');
+      if (!res.ok) return;
+      const data = (await res.json()) as VkFeedResponse;
+      setVkFeed(data);
+    } catch {
+      // Keep current VK feed state on transient network failure
+    }
+  }, []);
+
   useEffect(() => {
     refreshStore();
     refreshMyOrders();
-  }, [refreshStore, refreshMyOrders]);
+    refreshVkFeed();
+  }, [refreshStore, refreshMyOrders, refreshVkFeed]);
 
   // Live SSE stream keeps backend Telegram poller active whenever site is open & pushes instant order updates
   useEffect(() => {
@@ -746,6 +761,7 @@ export default function App() {
           getProductQuantity={getProductQuantity}
           onSearchTrack={handleSearchTrack}
         />
+        <VkFeedSection feed={vkFeed} />
         <DeliverySection />
       </main>
 
@@ -829,6 +845,7 @@ export default function App() {
         onAdminTokenChange={setAdminToken}
         onRefreshStore={refreshStore}
         onRefreshOrders={refreshAdminOrders}
+        onRefreshVk={refreshVkFeed}
       />
 
       <PrivacyPolicyModal
