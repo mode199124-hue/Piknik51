@@ -1,14 +1,32 @@
 import { Lock, Smartphone } from 'lucide-react';
-import { LEGAL_REQUISITES, STORE_INFO } from '../types/store';
+import {
+  DEFAULT_STORE_SETTINGS,
+  LEGAL_REQUISITES,
+  STORE_INFO,
+  StoreSettings,
+  phoneToTelHref,
+  safeExternalHttpUrl,
+} from '../types/store';
 
 interface FooterProps {
+  settings?: StoreSettings;
   isPwaInstalled?: boolean;
   onOpenPrivacy: () => void;
   onOpenAdmin: () => void;
   onOpenPwa: () => void;
 }
 
-export function Footer({ isPwaInstalled = false, onOpenPrivacy, onOpenAdmin, onOpenPwa }: FooterProps) {
+export function Footer({
+  settings,
+  isPwaInstalled = false,
+  onOpenPrivacy,
+  onOpenAdmin,
+  onOpenPwa,
+}: FooterProps) {
+  const cfg = settings || DEFAULT_STORE_SETTINGS;
+  const phoneHref = phoneToTelHref(cfg.phone);
+  const vkUrl = safeExternalHttpUrl(cfg.vkUrl, DEFAULT_STORE_SETTINGS.vkUrl);
+
   return (
     <footer id="contacts" className="bg-[#080909] text-white border-t border-white/10 py-12">
       <div className="max-w-[1200px] mx-auto px-4 sm:px-6 lg:px-8">
@@ -29,17 +47,17 @@ export function Footer({ isPwaInstalled = false, onOpenPrivacy, onOpenAdmin, onO
             <div className="text-xs font-semibold text-[#FACC15] mb-2">Адреса и график</div>
             <div className="text-white">г. Кандалакша, ул. Советская, д. 5</div>
             <div className="text-white">г. Кандалакша, ул. Комсомольская, д. 13А</div>
-            <div className="text-white/70">{STORE_INFO.hours}</div>
+            <div className="text-white/70">{cfg.workHoursLabel}</div>
           </div>
 
           <div className="md:col-span-3 space-y-2.5 text-sm">
             <div className="text-xs font-semibold text-[#FACC15]">Контакты</div>
             <div>
               <a
-                href={STORE_INFO.phoneHref}
+                href={phoneHref}
                 className="font-medium text-white hover:text-[#FACC15] transition-colors tabular-nums"
               >
-                {STORE_INFO.phone}
+                {cfg.phone}
               </a>
             </div>
             <div>
@@ -52,7 +70,7 @@ export function Footer({ isPwaInstalled = false, onOpenPrivacy, onOpenAdmin, onO
             </div>
             <div className="pt-0.5">
               <a
-                href={STORE_INFO.vkUrl}
+                href={vkUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-[#FACC15] font-medium hover:underline underline-offset-4"

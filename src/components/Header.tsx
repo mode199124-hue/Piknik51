@@ -1,8 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Menu, Phone, ShoppingBag, X } from 'lucide-react';
-import { STORE_INFO, formatPrice } from '../types/store';
+import {
+  DEFAULT_STORE_SETTINGS,
+  STORE_INFO,
+  StoreSettings,
+  formatPrice,
+  phoneToTelHref,
+  safeExternalHttpUrl,
+} from '../types/store';
 
 interface HeaderProps {
+  settings?: StoreSettings;
   totalItems: number;
   subtotal: number;
   activeTrackedCount?: number;
@@ -16,6 +24,7 @@ const NAV_LINK_CLASS =
   'hover:text-[#FACC15] hover:underline underline-offset-4 decoration-[#FACC15] decoration-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer';
 
 export function Header({
+  settings,
   totalItems,
   subtotal,
   activeTrackedCount = 0,
@@ -24,6 +33,10 @@ export function Header({
   onOpenHistory,
   onOpenPwa,
 }: HeaderProps) {
+  const cfg = settings || DEFAULT_STORE_SETTINGS;
+  const phoneHref = phoneToTelHref(cfg.phone);
+  const partnerUrl = safeExternalHttpUrl(cfg.partnerUrl, DEFAULT_STORE_SETTINGS.partnerUrl);
+  const partnerLabel = cfg.partnerLinkLabel || DEFAULT_STORE_SETTINGS.partnerLinkLabel;
   const [phoneOpen, setPhoneOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [copiedPhone, setCopiedPhone] = useState(false);
@@ -59,7 +72,7 @@ export function Header({
 
   const handleCopyPhone = async () => {
     try {
-      await navigator.clipboard.writeText(STORE_INFO.phone);
+      await navigator.clipboard.writeText(cfg.phone);
       setCopiedPhone(true);
       window.setTimeout(() => setCopiedPhone(false), 1800);
     } catch {
@@ -113,12 +126,12 @@ export function Header({
             Доставка
           </a>
           <a
-            href={STORE_INFO.partnerUrl}
+            href={partnerUrl}
             target="_blank"
             rel="noopener noreferrer"
             className={NAV_LINK_CLASS}
           >
-            Хот-доги, шаверма
+            {partnerLabel}
           </a>
           {!isPwaInstalled && (
             <button type="button" onClick={onOpenPwa} className={NAV_LINK_CLASS}>
@@ -159,9 +172,9 @@ export function Header({
 
           {/* Mobile: tapping phone icon immediately triggers native call prompt */}
           <a
-            href={STORE_INFO.phoneHref}
-            aria-label={`Позвонить ${STORE_INFO.phone}`}
-            title={`Позвонить ${STORE_INFO.phone}`}
+            href={phoneHref}
+            aria-label={`Позвонить ${cfg.phone}`}
+            title={`Позвонить ${cfg.phone}`}
             className="md:hidden inline-flex items-center justify-center w-8 h-8 rounded-lg border border-white/15 bg-[#171918] text-[#FACC15] hover:border-[#FACC15]/60 active:scale-[0.98] transition-all shrink-0"
           >
             <Phone className="w-3.5 h-3.5" strokeWidth={2} />
@@ -173,7 +186,7 @@ export function Header({
               type="button"
               onClick={() => setPhoneOpen((prev) => !prev)}
               aria-expanded={phoneOpen}
-              aria-label={`Телефон магазина ${STORE_INFO.phone}`}
+              aria-label={`Телефон магазина ${cfg.phone}`}
               className={`inline-flex items-center justify-center w-9 h-9 rounded-lg border transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] ${
                 phoneOpen
                   ? 'border-[#FACC15] bg-[#1f2220] text-[#FACC15]'
@@ -194,9 +207,9 @@ export function Header({
             >
               <div className="text-[11px] font-medium text-white/55">Телефон магазина</div>
               <div className="mt-1 text-base font-bold text-white tabular-nums tracking-tight">
-                {STORE_INFO.phone}
+                {cfg.phone}
               </div>
-              <div className="mt-0.5 text-[11px] text-white/60">{STORE_INFO.hours}</div>
+              <div className="mt-0.5 text-[11px] text-white/60">{cfg.workHoursLabel}</div>
 
               <div className="mt-3 flex items-center gap-2">
                 <button
@@ -217,7 +230,7 @@ export function Header({
                   )}
                 </button>
                 <a
-                  href={STORE_INFO.phoneHref}
+                  href={phoneHref}
                   className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-xs font-semibold hover:bg-[#EAB308] transition-colors"
                 >
                   Позвонить
@@ -267,13 +280,13 @@ export function Header({
               <span>Доставка и оплата</span>
             </a>
             <a
-              href={STORE_INFO.partnerUrl}
+              href={partnerUrl}
               target="_blank"
               rel="noopener noreferrer"
               onClick={() => setMobileMenuOpen(false)}
               className="flex items-center justify-between px-3 min-h-[42px] rounded-lg hover:bg-[#171918] hover:text-[#FACC15] transition-colors"
             >
-              <span>Хот-доги, шаверма</span>
+              <span>{partnerLabel}</span>
             </a>
             {!isPwaInstalled && (
               <button
@@ -288,12 +301,12 @@ export function Header({
               </button>
             )}
             <a
-              href={STORE_INFO.phoneHref}
+              href={phoneHref}
               onClick={() => setMobileMenuOpen(false)}
               className="mt-1 pt-2 border-t border-white/10 flex items-center justify-between px-3 min-h-[40px] text-xs text-white/65 hover:text-[#FACC15]"
             >
-              <span>{STORE_INFO.hours}</span>
-              <span className="font-semibold text-[#FACC15] tabular-nums">{STORE_INFO.phone}</span>
+              <span>{cfg.workHoursLabel}</span>
+              <span className="font-semibold text-[#FACC15] tabular-nums">{cfg.phone}</span>
             </a>
           </div>
         </nav>

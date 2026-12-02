@@ -11,8 +11,10 @@ import {
   VkFeedResponse,
   getCartItemUnitPrice,
   getInitialOrderWeight,
+  normalizeStoreSettings,
+  safeExternalHttpUrl,
 } from './types/store';
-import { ChevronRight, ExternalLink, Trophy } from 'lucide-react';
+import { ChevronRight, ExternalLink, PauseCircle, Trophy } from 'lucide-react';
 import { Header } from './components/Header';
 import { HeroCategorySlider } from './components/HeroCategorySlider';
 import { CatalogSection } from './components/CatalogSection';
@@ -207,7 +209,7 @@ export default function App() {
       setCategories(nextCategories);
       setProducts(nextProducts);
       if (data.settings) {
-        setSettings(data.settings);
+        setSettings(normalizeStoreSettings(data.settings));
       }
       setContest(data.contest ?? null);
 
@@ -655,7 +657,10 @@ export default function App() {
           <span>{settings.announcementText}</span>
           {settings.announcementLinkUrl && (
             <a
-              href={settings.announcementLinkUrl}
+              href={safeExternalHttpUrl(
+                settings.announcementLinkUrl,
+                DEFAULT_STORE_SETTINGS.announcementLinkUrl,
+              )}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 bg-[#0C0D0D] text-[#FACC15] px-3 py-1 rounded-md text-xs font-bold hover:bg-black transition-colors shadow cursor-pointer"
@@ -668,6 +673,7 @@ export default function App() {
       )}
 
       <Header
+        settings={settings}
         totalItems={totalItems}
         subtotal={subtotal}
         activeTrackedCount={activeTrackedOrders.length}
@@ -688,11 +694,22 @@ export default function App() {
         onOpenPwa={() => setIsPwaOpen(true)}
       />
 
+      {settings.ordersPaused && (
+        <div
+          role="status"
+          className="bg-amber-500/15 border-b border-amber-500/35 text-amber-200 px-4 py-2.5 text-xs sm:text-sm flex items-center justify-center gap-2 text-center"
+        >
+          <PauseCircle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>{settings.ordersPausedReason}</span>
+        </div>
+      )}
+
       <main className="flex-1 overflow-x-clip">
         {!isAppMode && (
           <HeroCategorySlider
             categories={categories}
             products={products}
+            settings={settings}
             isPwaInstalled={isAppMode}
             onSelectCategory={handleCategoryChange}
           />
@@ -762,10 +779,11 @@ export default function App() {
           onSearchTrack={handleSearchTrack}
         />
         <VkFeedSection feed={vkFeed} />
-        <DeliverySection />
+        <DeliverySection settings={settings} />
       </main>
 
       <Footer
+        settings={settings}
         isPwaInstalled={isAppMode}
         onOpenPrivacy={() => setIsPrivacyOpen(true)}
         onOpenAdmin={() => setIsAdminOpen(true)}
@@ -788,6 +806,7 @@ export default function App() {
         isOpen={isCartOpen}
         onClose={() => setIsCartOpen(false)}
         items={cartItems}
+        settings={settings}
         liveOrders={myOrders}
         finishingOrderId={finishingOrderId}
         cancellingOrderId={cancellingOrderId}

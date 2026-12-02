@@ -147,6 +147,7 @@ export interface Order {
   items: OrderItem[];
   subtotal: number;
   deliveryFee: number;
+  discount?: number;
   total: number;
   status: OrderStatus;
   trackingFinished?: boolean;
@@ -171,6 +172,45 @@ export interface DeliveryOption {
 }
 
 export interface StoreSettings {
+  // Режим работы и экстренная пауза
+  ordersPaused: boolean;
+  ordersPausedReason: string;
+  workStartTime: string;
+  workEndTime: string;
+  orderCutoffTime: string;
+  workHoursLabel: string;
+  deliveryHoursLabel: string;
+  sundayDeliveryEnabled: boolean;
+  deliverySlots: string[];
+
+  // Доставка и скидки
+  minDeliveryOrder: number;
+  deliveryFee: number;
+  freeDeliveryFrom: number;
+  pickupDiscountPercent: number;
+  deliveryNote: string;
+
+  // Получение и оплата
+  allowDelivery: boolean;
+  allowPickup: boolean;
+  allowCardPayment: boolean;
+  allowCashPayment: boolean;
+  pickupNote: string;
+
+  // Контакты и акции
+  phone: string;
+  vkUrl: string;
+  partnerUrl: string;
+  partnerLinkLabel: string;
+  promoNote: string;
+
+  // Уведомления
+  telegramNotifyNewOrders: boolean;
+  telegramNotifyStatusChanges: boolean;
+  telegramDailyReportEnabled: boolean;
+  telegramDailyReportHour: number;
+
+  // Анонс-баннер
   announcementEnabled: boolean;
   announcementText: string;
   announcementLinkText: string;
@@ -387,11 +427,180 @@ export interface VisitAnalyticsSummary {
 }
 
 export const DEFAULT_STORE_SETTINGS: StoreSettings = {
+  ordersPaused: false,
+  ordersPausedReason: 'Приём заказов временно приостановлен. Пожалуйста, попробуйте чуть позже.',
+  workStartTime: '10:30',
+  workEndTime: '18:30',
+  orderCutoffTime: '18:00',
+  workHoursLabel: 'Ежедневно с 10:30 до 18:30',
+  deliveryHoursLabel: 'Пн–Сб с 10:30 до 18:30 (воскресенье — выходной)',
+  sundayDeliveryEnabled: false,
+  deliverySlots: ['10:30 – 12:30', '12:30 – 14:30', '14:30 – 16:30', '16:30 – 18:30'],
+
+  minDeliveryOrder: 1000,
+  deliveryFee: 200,
+  freeDeliveryFrom: 1500,
+  pickupDiscountPercent: 0,
+  deliveryNote:
+    'Доставка по г. Кандалакша — 200 ₽, бесплатно от 1 500 ₽. По воскресеньям доставка не осуществляется.',
+
+  allowDelivery: true,
+  allowPickup: true,
+  allowCardPayment: true,
+  allowCashPayment: true,
+  pickupNote: 'Самовывоз из магазинов на ул. Советская, д. 5 или ул. Комсомольская, д. 13А.',
+
+  phone: '+7 (911) 063-47-85',
+  vkUrl: 'https://vk.com/piknik_knd',
+  partnerUrl: 'https://edaknd.ru',
+  partnerLinkLabel: 'Хот-доги, шаверма',
+  promoNote: '',
+
+  telegramNotifyNewOrders: true,
+  telegramNotifyStatusChanges: true,
+  telegramDailyReportEnabled: true,
+  telegramDailyReportHour: 20,
+
   announcementEnabled: false,
   announcementText: '🔥 Горячие пельмени, бургеры, хот-доги и шаурма с доставкой в Кандалакше!',
   announcementLinkText: 'Перейти на edaknd.ru',
   announcementLinkUrl: 'https://edaknd.ru',
 };
+
+export function safeExternalHttpUrl(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return fallback;
+  }
+  return fallback;
+}
+
+export function phoneToTelHref(phone: string): string {
+  const digits = (phone || '').replace(/\D/g, '');
+  if (!digits) return 'tel:+79110634785';
+  const normalized = digits.startsWith('8') && digits.length === 11 ? `7${digits.slice(1)}` : digits;
+  return `tel:+${normalized}`;
+}
+
+export function parseTimeHHMM(raw: unknown, fallback: string): {
+  text: string;
+  hour: number;
+  minute: number;
+  totalMinutes: number;
+} {
+  const str = typeof raw === 'string' ? raw.trim() : '';
+  const match = str.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+  const chosen = match ? `${match[1].padStart(2, '0')}:${match[2]}` : fallback;
+  const [h, m] = chosen.split(':').map(Number);
+  return {
+    text: chosen,
+    hour: h,
+    minute: m,
+    totalMinutes: h * 60 + m,
+  };
+}
+
+export function normalizeStoreSettings(raw?: Partial<StoreSettings> | null): StoreSettings {
+  const r = raw || {};
+  const allowDelivery = r.allowDelivery !== false;
+  const allowPickup = r.allowPickup !== false || !allowDelivery;
+  const allowCardPayment = r.allowCardPayment !== false;
+  const allowCashPayment = r.allowCashPayment !== false || !allowCardPayment;
+  const rawSlots = Array.isArray(r.deliverySlots)
+    ? r.deliverySlots.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean).slice(0, 12)
+    : [];
+
+  return {
+    ordersPaused: r.ordersPaused === true,
+    ordersPausedReason:
+      typeof r.ordersPausedReason === 'string' && r.ordersPausedReason.trim()
+        ? r.ordersPausedReason.trim().slice(0, 240)
+        : DEFAULT_STORE_SETTINGS.ordersPausedReason,
+    workStartTime: parseTimeHHMM(r.workStartTime, DEFAULT_STORE_SETTINGS.workStartTime).text,
+    workEndTime: parseTimeHHMM(r.workEndTime, DEFAULT_STORE_SETTINGS.workEndTime).text,
+    orderCutoffTime: parseTimeHHMM(r.orderCutoffTime, DEFAULT_STORE_SETTINGS.orderCutoffTime).text,
+    workHoursLabel:
+      typeof r.workHoursLabel === 'string' && r.workHoursLabel.trim()
+        ? r.workHoursLabel.trim().slice(0, 120)
+        : DEFAULT_STORE_SETTINGS.workHoursLabel,
+    deliveryHoursLabel:
+      typeof r.deliveryHoursLabel === 'string' && r.deliveryHoursLabel.trim()
+        ? r.deliveryHoursLabel.trim().slice(0, 140)
+        : DEFAULT_STORE_SETTINGS.deliveryHoursLabel,
+    sundayDeliveryEnabled: r.sundayDeliveryEnabled === true,
+    deliverySlots: rawSlots.length > 0 ? rawSlots : DEFAULT_STORE_SETTINGS.deliverySlots,
+
+    minDeliveryOrder:
+      typeof r.minDeliveryOrder === 'number' && Number.isFinite(r.minDeliveryOrder)
+        ? Math.max(0, Math.min(50000, Math.round(r.minDeliveryOrder)))
+        : DEFAULT_STORE_SETTINGS.minDeliveryOrder,
+    deliveryFee:
+      typeof r.deliveryFee === 'number' && Number.isFinite(r.deliveryFee)
+        ? Math.max(0, Math.min(5000, Math.round(r.deliveryFee)))
+        : DEFAULT_STORE_SETTINGS.deliveryFee,
+    freeDeliveryFrom:
+      typeof r.freeDeliveryFrom === 'number' && Number.isFinite(r.freeDeliveryFrom)
+        ? Math.max(0, Math.min(100000, Math.round(r.freeDeliveryFrom)))
+        : DEFAULT_STORE_SETTINGS.freeDeliveryFrom,
+    pickupDiscountPercent:
+      typeof r.pickupDiscountPercent === 'number' && Number.isFinite(r.pickupDiscountPercent)
+        ? Math.max(0, Math.min(30, Math.round(r.pickupDiscountPercent)))
+        : DEFAULT_STORE_SETTINGS.pickupDiscountPercent,
+    deliveryNote:
+      typeof r.deliveryNote === 'string' && r.deliveryNote.trim()
+        ? r.deliveryNote.trim().slice(0, 320)
+        : DEFAULT_STORE_SETTINGS.deliveryNote,
+
+    allowDelivery,
+    allowPickup,
+    allowCardPayment,
+    allowCashPayment,
+    pickupNote:
+      typeof r.pickupNote === 'string' && r.pickupNote.trim()
+        ? r.pickupNote.trim().slice(0, 320)
+        : DEFAULT_STORE_SETTINGS.pickupNote,
+
+    phone:
+      typeof r.phone === 'string' && r.phone.trim()
+        ? r.phone.trim().slice(0, 40)
+        : DEFAULT_STORE_SETTINGS.phone,
+    vkUrl: safeExternalHttpUrl(r.vkUrl, DEFAULT_STORE_SETTINGS.vkUrl),
+    partnerUrl: safeExternalHttpUrl(r.partnerUrl, DEFAULT_STORE_SETTINGS.partnerUrl),
+    partnerLinkLabel:
+      typeof r.partnerLinkLabel === 'string' && r.partnerLinkLabel.trim()
+        ? r.partnerLinkLabel.trim().slice(0, 60)
+        : DEFAULT_STORE_SETTINGS.partnerLinkLabel,
+    promoNote:
+      typeof r.promoNote === 'string' ? r.promoNote.trim().slice(0, 320) : DEFAULT_STORE_SETTINGS.promoNote,
+
+    telegramNotifyNewOrders: r.telegramNotifyNewOrders !== false,
+    telegramNotifyStatusChanges: r.telegramNotifyStatusChanges !== false,
+    telegramDailyReportEnabled: r.telegramDailyReportEnabled !== false,
+    telegramDailyReportHour:
+      typeof r.telegramDailyReportHour === 'number' && Number.isFinite(r.telegramDailyReportHour)
+        ? Math.max(12, Math.min(23, Math.round(r.telegramDailyReportHour)))
+        : DEFAULT_STORE_SETTINGS.telegramDailyReportHour,
+
+    announcementEnabled: r.announcementEnabled === true,
+    announcementText:
+      typeof r.announcementText === 'string' && r.announcementText.trim()
+        ? r.announcementText.trim().slice(0, 260)
+        : DEFAULT_STORE_SETTINGS.announcementText,
+    announcementLinkText:
+      typeof r.announcementLinkText === 'string' && r.announcementLinkText.trim()
+        ? r.announcementLinkText.trim().slice(0, 80)
+        : DEFAULT_STORE_SETTINGS.announcementLinkText,
+    announcementLinkUrl: safeExternalHttpUrl(
+      r.announcementLinkUrl,
+      DEFAULT_STORE_SETTINGS.announcementLinkUrl,
+    ),
+  };
+}
 
 export const STORE_INFO = {
   brand: 'ПИКНИК',
@@ -480,14 +689,16 @@ export const DELIVERY_TIME_SLOTS = [
   '16:30 – 18:30',
 ];
 
-export function getMoscowTimeInfo(): {
+export function getMoscowTimeInfo(cutoffTime: string = '18:00'): {
   year: number;
   month: number;
   day: number;
   hour: number;
   minute: number;
   dateIso: string;
+  timeStr: string;
   isAfter18: boolean;
+  isAfterCutoff: boolean;
 } {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Europe/Moscow',
@@ -507,6 +718,9 @@ export function getMoscowTimeInfo(): {
   const hour = rawHour === 24 ? 0 : rawHour;
   const minute = getNum('minute');
   const dateIso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const timeStr = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  const cutoff = parseTimeHHMM(cutoffTime, '18:00');
+  const nowMinutes = hour * 60 + minute;
 
   return {
     year,
@@ -515,7 +729,41 @@ export function getMoscowTimeInfo(): {
     hour,
     minute,
     dateIso,
+    timeStr,
     isAfter18: hour >= 18,
+    isAfterCutoff: nowMinutes >= cutoff.totalMinutes,
+  };
+}
+
+export function getStoreOpenStatus(settings: StoreSettings): {
+  isPaused: boolean;
+  isOpenWindow: boolean;
+  canOrderForToday: boolean;
+  mskTimeStr: string;
+  statusText: string;
+} {
+  const msk = getMoscowTimeInfo(settings.orderCutoffTime);
+  const start = parseTimeHHMM(settings.workStartTime, '10:30');
+  const end = parseTimeHHMM(settings.workEndTime, '18:30');
+  const nowMinutes = msk.hour * 60 + msk.minute;
+  const isOpenWindow = nowMinutes >= start.totalMinutes && nowMinutes < end.totalMinutes;
+  const canOrderForToday = !settings.ordersPaused && !msk.isAfterCutoff;
+
+  let statusText = 'Открыто, приём заказов идёт';
+  if (settings.ordersPaused) {
+    statusText = 'Приём заказов на экстренной паузе';
+  } else if (msk.isAfterCutoff) {
+    statusText = `Приём на сегодня завершён (после ${settings.orderCutoffTime} МСК), можно оформить на завтра`;
+  } else if (!isOpenWindow) {
+    statusText = `Сейчас нерабочее время (открытие в ${settings.workStartTime} МСК), можно оформить предзаказ`;
+  }
+
+  return {
+    isPaused: settings.ordersPaused,
+    isOpenWindow,
+    canOrderForToday,
+    mskTimeStr: msk.timeStr,
+    statusText,
   };
 }
 
@@ -532,8 +780,14 @@ export interface DeliveryDayOption {
 export function getNextDeliveryDays(
   deliveryType: 'delivery' | 'pickup' = 'delivery',
   dayCount: number = 4,
+  options?: {
+    orderCutoffTime?: string;
+    sundayDeliveryEnabled?: boolean;
+  },
 ): DeliveryDayOption[] {
-  const msk = getMoscowTimeInfo();
+  const cutoffStr = options?.orderCutoffTime || '18:00';
+  const sundayEnabled = options?.sundayDeliveryEnabled === true;
+  const msk = getMoscowTimeInfo(cutoffStr);
   const formatter = new Intl.DateTimeFormat('ru-RU', {
     timeZone: 'Europe/Moscow',
     day: 'numeric',
@@ -570,13 +824,13 @@ export function getNextDeliveryDays(
     let disabledReason = '';
     let subLabel = dateText;
 
-    if (isToday && msk.isAfter18) {
+    if (isToday && msk.isAfterCutoff) {
       disabled = true;
-      disabledReason = 'после 18:00';
-      subLabel = 'после 18:00';
+      disabledReason = `после ${cutoffStr}`;
+      subLabel = `после ${cutoffStr}`;
     }
 
-    if (deliveryType === 'delivery' && isSunday) {
+    if (deliveryType === 'delivery' && isSunday && !sundayEnabled) {
       disabled = true;
       disabledReason = 'вс — нет доставки';
       subLabel = 'нет доставки';

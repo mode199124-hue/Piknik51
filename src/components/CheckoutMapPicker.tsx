@@ -18,6 +18,10 @@ interface CheckoutMapPickerProps {
   address: string;
   apartment: string;
   savedAddressesVersion?: number;
+  allowDelivery?: boolean;
+  allowPickup?: boolean;
+  pickupDiscountPercent?: number;
+  workHoursLabel?: string;
   onChangeDeliveryType: (mode: 'delivery' | 'pickup') => void;
   onChangeAddress: (address: string) => void;
   onChangeApartment: (apartment: string) => void;
@@ -37,6 +41,10 @@ export function CheckoutMapPicker({
   address,
   apartment,
   savedAddressesVersion = 0,
+  allowDelivery = true,
+  allowPickup = true,
+  pickupDiscountPercent = 0,
+  workHoursLabel,
   onChangeDeliveryType,
   onChangeAddress,
   onChangeApartment,
@@ -452,30 +460,38 @@ export function CheckoutMapPicker({
 
         <div className="absolute top-3 inset-x-3 z-[450] flex items-center justify-center">
           <div className="w-full max-w-sm bg-[#0C0D0D]/95 backdrop-blur-md rounded-full p-1 flex items-center border border-white/15 shadow-lg">
-            <button
-              type="button"
-              onClick={() => onChangeDeliveryType('delivery')}
-              className={`flex-1 h-9 rounded-full text-xs font-semibold tracking-wide flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                deliveryType === 'delivery'
-                  ? 'bg-[#FACC15] text-[#0C0D0D]'
-                  : 'text-white/80 hover:text-white'
-              }`}
-            >
-              <Bike className="w-3.5 h-3.5 shrink-0" />
-              <span>ДОСТАВКА</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onChangeDeliveryType('pickup')}
-              className={`flex-1 h-9 rounded-full text-xs font-semibold tracking-wide flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                deliveryType === 'pickup'
-                  ? 'bg-[#FACC15] text-[#0C0D0D]'
-                  : 'text-white/80 hover:text-white'
-              }`}
-            >
-              <Store className="w-3.5 h-3.5 shrink-0" />
-              <span>САМОВЫВОЗ</span>
-            </button>
+            {allowDelivery && (
+              <button
+                type="button"
+                onClick={() => onChangeDeliveryType('delivery')}
+                className={`flex-1 h-9 rounded-full text-xs font-semibold tracking-wide flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                  deliveryType === 'delivery'
+                    ? 'bg-[#FACC15] text-[#0C0D0D]'
+                    : 'text-white/80 hover:text-white'
+                }`}
+              >
+                <Bike className="w-3.5 h-3.5 shrink-0" />
+                <span>ДОСТАВКА</span>
+              </button>
+            )}
+            {allowPickup && (
+              <button
+                type="button"
+                onClick={() => onChangeDeliveryType('pickup')}
+                className={`flex-1 h-9 rounded-full text-xs font-semibold tracking-wide flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                  deliveryType === 'pickup'
+                    ? 'bg-[#FACC15] text-[#0C0D0D]'
+                    : 'text-white/80 hover:text-white'
+                }`}
+              >
+                <Store className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {pickupDiscountPercent > 0
+                    ? `САМОВЫВОЗ −${pickupDiscountPercent}%`
+                    : 'САМОВЫВОЗ'}
+                </span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -688,7 +704,9 @@ export function CheckoutMapPicker({
                   }`}
                 >
                   <div className="text-sm font-semibold text-white">{store.shortStreet}</div>
-                  <div className="text-xs text-[#FACC15] mt-0.5">{store.hours}</div>
+                  <div className="text-xs text-[#FACC15] mt-0.5">
+                    {workHoursLabel || store.hours}
+                  </div>
                 </button>
               );
             })}

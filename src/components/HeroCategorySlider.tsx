@@ -1,7 +1,15 @@
 import { useEffect, useState } from 'react';
 import { ArrowRight, ChevronLeft, ChevronRight, MapPin } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Category, Product, STORE_INFO } from '../types/store';
+import {
+  Category,
+  DEFAULT_STORE_SETTINGS,
+  Product,
+  STORE_INFO,
+  StoreSettings,
+  formatPrice,
+  safeExternalHttpUrl,
+} from '../types/store';
 import { ResilientImage } from './ResilientImage';
 import partnerFastfoodHero from '../assets/images/partner_fastfood_hero_1795770680718.jpg';
 import heroSlideMeat from '../assets/images/hero_slide_meat_1795875496856.jpg';
@@ -16,6 +24,7 @@ import heroSlidePets from '../assets/images/hero_slide_pets_1795878710079.jpg';
 interface HeroCategorySliderProps {
   categories: Category[];
   products?: Product[];
+  settings?: StoreSettings;
   isPwaInstalled?: boolean;
   onSelectCategory: (categoryId: string) => void;
 }
@@ -24,17 +33,20 @@ const SLIDE_INTERVAL_MS = 4500;
 
 export function HeroCategorySlider({
   categories,
+  settings,
   isPwaInstalled = false,
   onSelectCategory,
 }: HeroCategorySliderProps) {
   const [activeIndex, setActiveIndex] = useState(0);
+  const cfg = settings || DEFAULT_STORE_SETTINGS;
+  const partnerUrl = safeExternalHttpUrl(cfg.partnerUrl, DEFAULT_STORE_SETTINGS.partnerUrl);
 
   const partnerSlide: Category & { isPartner: boolean; eyebrow: string; location: string; deliveryNote: string } = {
     id: 'partner-edaknd',
     name: 'Пельмени, бургеры, хот-доги и шаурма',
     eyebrow: 'Партнёр «Пелемешка» · edaknd.ru',
     location: 'г. Кандалакша, ул. Советская, д. 5',
-    deliveryNote: 'Бесплатная доставка от 1500 ₽',
+    deliveryNote: `Бесплатная доставка от ${formatPrice(cfg.freeDeliveryFrom)}`,
     subtitle:
       'Горячие пельмени, крафтовые бургеры, хот-доги, шаурма, купаты, закуски, морсы и десерты. Скидка 10% на самовывоз.',
     image: partnerFastfoodHero,
@@ -100,7 +112,7 @@ export function HeroCategorySlider({
 
   const handleGoToCategory = (cat: (typeof safeCategories)[number]) => {
     if (cat.id === 'partner-edaknd' || cat.isPartner) {
-      window.open(STORE_INFO.partnerUrl, '_blank', 'noopener,noreferrer');
+      window.open(partnerUrl, '_blank', 'noopener,noreferrer');
       return;
     }
     onSelectCategory(cat.id);
@@ -198,7 +210,7 @@ export function HeroCategorySlider({
 
                   {activeCat.isPartner ? (
                     <a
-                      href={STORE_INFO.partnerUrl}
+                      href={partnerUrl}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="text-xs sm:text-sm font-medium text-white/85 underline underline-offset-4 decoration-white/35 hover:text-[#FACC15] hover:decoration-[#FACC15] transition-colors"
@@ -210,7 +222,9 @@ export function HeroCategorySlider({
                       href="#delivery"
                       className="text-xs sm:text-sm font-medium text-white/85 underline underline-offset-4 decoration-white/35 hover:text-[#FACC15] hover:decoration-[#FACC15] transition-colors"
                     >
-                      Бесплатная доставка от 1500 ₽
+                      {cfg.freeDeliveryFrom > 0
+                        ? `Бесплатная доставка от ${formatPrice(cfg.freeDeliveryFrom)}`
+                        : 'Доставка по городу'}
                     </a>
                   )}
                 </div>

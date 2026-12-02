@@ -116,6 +116,7 @@ export interface OrderRecord {
   items: OrderItemRecord[];
   subtotal: number;
   deliveryFee: number;
+  discount?: number;
   total: number;
   status: OrderStatus;
   trackingFinished?: boolean;
@@ -291,6 +292,39 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
 }
 
 export interface StoreSettingsRecord {
+  ordersPaused: boolean;
+  ordersPausedReason: string;
+  workStartTime: string;
+  workEndTime: string;
+  orderCutoffTime: string;
+  workHoursLabel: string;
+  deliveryHoursLabel: string;
+  sundayDeliveryEnabled: boolean;
+  deliverySlots: string[];
+
+  minDeliveryOrder: number;
+  deliveryFee: number;
+  freeDeliveryFrom: number;
+  pickupDiscountPercent: number;
+  deliveryNote: string;
+
+  allowDelivery: boolean;
+  allowPickup: boolean;
+  allowCardPayment: boolean;
+  allowCashPayment: boolean;
+  pickupNote: string;
+
+  phone: string;
+  vkUrl: string;
+  partnerUrl: string;
+  partnerLinkLabel: string;
+  promoNote: string;
+
+  telegramNotifyNewOrders: boolean;
+  telegramNotifyStatusChanges: boolean;
+  telegramDailyReportEnabled: boolean;
+  telegramDailyReportHour: number;
+
   announcementEnabled: boolean;
   announcementText: string;
   announcementLinkText: string;
@@ -298,6 +332,40 @@ export interface StoreSettingsRecord {
 }
 
 const DEFAULT_SETTINGS: StoreSettingsRecord = {
+  ordersPaused: false,
+  ordersPausedReason: 'Приём заказов временно приостановлен. Пожалуйста, попробуйте чуть позже.',
+  workStartTime: '10:30',
+  workEndTime: '18:30',
+  orderCutoffTime: '18:00',
+  workHoursLabel: 'Ежедневно с 10:30 до 18:30',
+  deliveryHoursLabel: 'Пн–Сб с 10:30 до 18:30 (воскресенье — выходной)',
+  sundayDeliveryEnabled: false,
+  deliverySlots: ['10:30 – 12:30', '12:30 – 14:30', '14:30 – 16:30', '16:30 – 18:30'],
+
+  minDeliveryOrder: 1000,
+  deliveryFee: 200,
+  freeDeliveryFrom: 1500,
+  pickupDiscountPercent: 0,
+  deliveryNote:
+    'Доставка по г. Кандалакша — 200 ₽, бесплатно от 1 500 ₽. По воскресеньям доставка не осуществляется.',
+
+  allowDelivery: true,
+  allowPickup: true,
+  allowCardPayment: true,
+  allowCashPayment: true,
+  pickupNote: 'Самовывоз из магазинов на ул. Советская, д. 5 или ул. Комсомольская, д. 13А.',
+
+  phone: '+7 (911) 063-47-85',
+  vkUrl: 'https://vk.com/piknik_knd',
+  partnerUrl: 'https://edaknd.ru',
+  partnerLinkLabel: 'Хот-доги, шаверма',
+  promoNote: '',
+
+  telegramNotifyNewOrders: true,
+  telegramNotifyStatusChanges: true,
+  telegramDailyReportEnabled: true,
+  telegramDailyReportHour: 20,
+
   announcementEnabled: false,
   announcementText: '🔥 Горячие пельмени, бургеры, хот-доги и шаурма с доставкой в Кандалакше!',
   announcementLinkText: 'Перейти на edaknd.ru',
@@ -539,21 +607,124 @@ function getEligibleContestOrders(db: StoreDatabase, contest: ContestConfigRecor
     });
 }
 
+function safeServerExternalHttpUrl(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol === 'https:' || u.protocol === 'http:') return u.toString();
+  } catch {
+    return fallback;
+  }
+  return fallback;
+}
+
+function parseServerTimeHHMM(raw: unknown, fallback: string): {
+  text: string;
+  hour: number;
+  minute: number;
+  totalMinutes: number;
+} {
+  const str = typeof raw === 'string' ? raw.trim() : '';
+  const match = str.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+  const chosen = match ? `${match[1].padStart(2, '0')}:${match[2]}` : fallback;
+  const [h, m] = chosen.split(':').map(Number);
+  return { text: chosen, hour: h, minute: m, totalMinutes: h * 60 + m };
+}
+
 function normalizeSettings(raw?: Partial<StoreSettingsRecord>): StoreSettingsRecord {
+  const r = raw || {};
+  const allowDelivery = r.allowDelivery !== false;
+  const allowPickup = r.allowPickup !== false || !allowDelivery;
+  const allowCardPayment = r.allowCardPayment !== false;
+  const allowCashPayment = r.allowCashPayment !== false || !allowCardPayment;
+  const rawSlots = Array.isArray(r.deliverySlots)
+    ? r.deliverySlots.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean).slice(0, 12)
+    : [];
+
   return {
-    announcementEnabled: raw?.announcementEnabled === true,
+    ordersPaused: r.ordersPaused === true,
+    ordersPausedReason:
+      typeof r.ordersPausedReason === 'string' && r.ordersPausedReason.trim()
+        ? r.ordersPausedReason.trim().slice(0, 240)
+        : DEFAULT_SETTINGS.ordersPausedReason,
+    workStartTime: parseServerTimeHHMM(r.workStartTime, DEFAULT_SETTINGS.workStartTime).text,
+    workEndTime: parseServerTimeHHMM(r.workEndTime, DEFAULT_SETTINGS.workEndTime).text,
+    orderCutoffTime: parseServerTimeHHMM(r.orderCutoffTime, DEFAULT_SETTINGS.orderCutoffTime).text,
+    workHoursLabel:
+      typeof r.workHoursLabel === 'string' && r.workHoursLabel.trim()
+        ? r.workHoursLabel.trim().slice(0, 120)
+        : DEFAULT_SETTINGS.workHoursLabel,
+    deliveryHoursLabel:
+      typeof r.deliveryHoursLabel === 'string' && r.deliveryHoursLabel.trim()
+        ? r.deliveryHoursLabel.trim().slice(0, 140)
+        : DEFAULT_SETTINGS.deliveryHoursLabel,
+    sundayDeliveryEnabled: r.sundayDeliveryEnabled === true,
+    deliverySlots: rawSlots.length > 0 ? rawSlots : DEFAULT_SETTINGS.deliverySlots,
+
+    minDeliveryOrder:
+      typeof r.minDeliveryOrder === 'number' && Number.isFinite(r.minDeliveryOrder)
+        ? Math.max(0, Math.min(50000, Math.round(r.minDeliveryOrder)))
+        : DEFAULT_SETTINGS.minDeliveryOrder,
+    deliveryFee:
+      typeof r.deliveryFee === 'number' && Number.isFinite(r.deliveryFee)
+        ? Math.max(0, Math.min(5000, Math.round(r.deliveryFee)))
+        : DEFAULT_SETTINGS.deliveryFee,
+    freeDeliveryFrom:
+      typeof r.freeDeliveryFrom === 'number' && Number.isFinite(r.freeDeliveryFrom)
+        ? Math.max(0, Math.min(100000, Math.round(r.freeDeliveryFrom)))
+        : DEFAULT_SETTINGS.freeDeliveryFrom,
+    pickupDiscountPercent:
+      typeof r.pickupDiscountPercent === 'number' && Number.isFinite(r.pickupDiscountPercent)
+        ? Math.max(0, Math.min(30, Math.round(r.pickupDiscountPercent)))
+        : DEFAULT_SETTINGS.pickupDiscountPercent,
+    deliveryNote:
+      typeof r.deliveryNote === 'string' && r.deliveryNote.trim()
+        ? r.deliveryNote.trim().slice(0, 320)
+        : DEFAULT_SETTINGS.deliveryNote,
+
+    allowDelivery,
+    allowPickup,
+    allowCardPayment,
+    allowCashPayment,
+    pickupNote:
+      typeof r.pickupNote === 'string' && r.pickupNote.trim()
+        ? r.pickupNote.trim().slice(0, 320)
+        : DEFAULT_SETTINGS.pickupNote,
+
+    phone:
+      typeof r.phone === 'string' && r.phone.trim()
+        ? r.phone.trim().slice(0, 40)
+        : DEFAULT_SETTINGS.phone,
+    vkUrl: safeServerExternalHttpUrl(r.vkUrl, DEFAULT_SETTINGS.vkUrl),
+    partnerUrl: safeServerExternalHttpUrl(r.partnerUrl, DEFAULT_SETTINGS.partnerUrl),
+    partnerLinkLabel:
+      typeof r.partnerLinkLabel === 'string' && r.partnerLinkLabel.trim()
+        ? r.partnerLinkLabel.trim().slice(0, 60)
+        : DEFAULT_SETTINGS.partnerLinkLabel,
+    promoNote:
+      typeof r.promoNote === 'string' ? r.promoNote.trim().slice(0, 320) : DEFAULT_SETTINGS.promoNote,
+
+    telegramNotifyNewOrders: r.telegramNotifyNewOrders !== false,
+    telegramNotifyStatusChanges: r.telegramNotifyStatusChanges !== false,
+    telegramDailyReportEnabled: r.telegramDailyReportEnabled !== false,
+    telegramDailyReportHour:
+      typeof r.telegramDailyReportHour === 'number' && Number.isFinite(r.telegramDailyReportHour)
+        ? Math.max(12, Math.min(23, Math.round(r.telegramDailyReportHour)))
+        : DEFAULT_SETTINGS.telegramDailyReportHour,
+
+    announcementEnabled: r.announcementEnabled === true,
     announcementText:
-      typeof raw?.announcementText === 'string' && raw.announcementText.trim()
-        ? raw.announcementText.trim()
+      typeof r.announcementText === 'string' && r.announcementText.trim()
+        ? r.announcementText.trim().slice(0, 260)
         : DEFAULT_SETTINGS.announcementText,
     announcementLinkText:
-      typeof raw?.announcementLinkText === 'string' && raw.announcementLinkText.trim()
-        ? raw.announcementLinkText.trim()
+      typeof r.announcementLinkText === 'string' && r.announcementLinkText.trim()
+        ? r.announcementLinkText.trim().slice(0, 80)
         : DEFAULT_SETTINGS.announcementLinkText,
-    announcementLinkUrl:
-      typeof raw?.announcementLinkUrl === 'string' && raw.announcementLinkUrl.trim()
-        ? raw.announcementLinkUrl.trim()
-        : DEFAULT_SETTINGS.announcementLinkUrl,
+    announcementLinkUrl: safeServerExternalHttpUrl(
+      r.announcementLinkUrl,
+      DEFAULT_SETTINGS.announcementLinkUrl,
+    ),
   };
 }
 
@@ -1075,6 +1246,7 @@ function buildTelegramOrderText(order: OrderRecord): string {
     itemsText,
     '',
     `Товары: ${escapeHtml(formatMoney(order.subtotal))}`,
+    (order.discount || 0) > 0 ? `Скидка за самовывоз: −${escapeHtml(formatMoney(order.discount!))}` : null,
     `Доставка: ${order.deliveryFee === 0 ? 'Бесплатно' : escapeHtml(formatMoney(order.deliveryFee))}`,
     `💰 <b>Итого: ${escapeHtml(formatMoney(order.total))}</b>`,
   ]
@@ -1129,6 +1301,8 @@ async function sendTelegramOrderNotification(orderId: string): Promise<void> {
   if (!tg) return;
 
   const db = loadStore();
+  const settings = normalizeSettings(db.settings);
+  if (!settings.telegramNotifyNewOrders) return;
   const order = db.orders.find((o) => o.id === orderId);
   if (!order) return;
 
@@ -1298,6 +1472,8 @@ async function sendCustomerOrderConfirmation(order: OrderRecord): Promise<void> 
 }
 
 async function notifyCustomerOrderStatusChange(order: OrderRecord): Promise<void> {
+  const settings = normalizeSettings(loadStore().settings);
+  if (!settings.telegramNotifyStatusChanges) return;
   const tgChatId = order.customerTelegramChatId;
   const maxChatId = order.customerMaxChatId;
   if (!tgChatId && !maxChatId) return;
@@ -1332,8 +1508,8 @@ async function notifyCustomerOrderStatusChange(order: OrderRecord): Promise<void
     case 'Отменён':
       title = `❌ <b>Заказ ${escapeHtml(order.orderNumber)} отменён.</b>`;
       hint = order.cancelledByCustomer
-        ? `Вы отменили заказ на сайте. Если потребуется помощь, позвоните: +7 (911) 063-47-85`
-        : `Если у вас возникли вопросы, свяжитесь с магазином: +7 (911) 063-47-85`;
+        ? `Вы отменили заказ на сайте. Если потребуется помощь, позвоните: ${escapeHtml(settings.phone)}`
+        : `Если у вас возникли вопросы, свяжитесь с магазином: ${escapeHtml(settings.phone)}`;
       break;
     default:
       title = `ℹ️ <b>Статус заказа ${escapeHtml(order.orderNumber)}: ${escapeHtml(order.status)}</b>`;
@@ -1502,6 +1678,363 @@ async function forceCloseTelegramMessage(
   }
 }
 
+function getOwnerTelegramReplyKeyboard() {
+  return {
+    keyboard: [
+      [{ text: '📊 Статистика сегодня' }, { text: '📅 За неделю' }],
+      [{ text: '📦 Активные заказы' }, { text: '🧾 Итоги дня' }],
+      [{ text: '⚙️ Режим и пауза' }, { text: '🏆 Конкурс' }],
+    ],
+    resize_keyboard: true,
+    is_persistent: true,
+  };
+}
+
+async function editOrSendTelegramOwnerMessage(
+  token: string,
+  chatId: string,
+  text: string,
+  replyMarkup?: unknown,
+  editMessageId?: number,
+): Promise<void> {
+  if (editMessageId) {
+    try {
+      const resp = await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          chat_id: chatId,
+          message_id: editMessageId,
+          text,
+          parse_mode: 'HTML',
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        }),
+      });
+      if (resp.ok) return;
+      const errBody = await resp.text();
+      if (errBody.includes('message is not modified')) return;
+    } catch {
+      // Fallback to sendMessage below
+    }
+  }
+
+  await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(8000),
+    body: JSON.stringify({
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    }),
+  }).catch(() => {});
+}
+
+function getStatsDateRangeMsk(period: 'today' | 'yesterday' | 'week' | 'month'): {
+  fromDate: string;
+  toDate: string;
+  title: string;
+} {
+  const now = new Date();
+  const todayIso = getMoscowDateTimeParts(now).dateIso;
+  if (period === 'today') {
+    return { fromDate: todayIso, toDate: todayIso, title: `Сегодня (${getMoscowDateTimeParts(now).displayDate})` };
+  }
+  if (period === 'yesterday') {
+    const yd = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const ydParts = getMoscowDateTimeParts(yd);
+    return { fromDate: ydParts.dateIso, toDate: ydParts.dateIso, title: `Вчера (${ydParts.displayDate})` };
+  }
+  if (period === 'week') {
+    const start = new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000);
+    const startParts = getMoscowDateTimeParts(start);
+    return { fromDate: startParts.dateIso, toDate: todayIso, title: `Последние 7 дней (с ${startParts.displayDate})` };
+  }
+  const start = new Date(now.getTime() - 29 * 24 * 60 * 60 * 1000);
+  const startParts = getMoscowDateTimeParts(start);
+  return { fromDate: startParts.dateIso, toDate: todayIso, title: `Последние 30 дней (с ${startParts.displayDate})` };
+}
+
+async function sendTelegramOwnerStats(
+  token: string,
+  chatId: string,
+  period: 'today' | 'yesterday' | 'week' | 'month',
+  editMessageId?: number,
+): Promise<void> {
+  const db = loadStore();
+  const analyticsDb = loadAnalytics();
+  const range = getStatsDateRangeMsk(period);
+  const summary = computeVisitAnalyticsSummary(db, analyticsDb, range.fromDate, range.toDate);
+
+  const periodOrders = db.orders.filter((order) => {
+    const dt = new Date(order.createdAt);
+    if (Number.isNaN(dt.getTime())) return false;
+    const dIso = getMoscowDateTimeParts(dt).dateIso;
+    return dIso >= range.fromDate && dIso <= range.toDate;
+  });
+
+  const doneOrders = periodOrders.filter((o) => o.status === 'Выполнен' || o.status === 'Завершён');
+  const cancelledOrders = periodOrders.filter((o) => o.status === 'Отменён');
+  const activeOrders = periodOrders.filter(
+    (o) => o.status !== 'Выполнен' && o.status !== 'Завершён' && o.status !== 'Отменён',
+  );
+
+  const doneSum = doneOrders.reduce((s, o) => s + (Number(o.total) || 0), 0);
+  const activeSum = activeOrders.reduce((s, o) => s + (Number(o.total) || 0), 0);
+  const validOrdersCount = doneOrders.length + activeOrders.length;
+  const totalValidSum = doneSum + activeSum;
+  const avgCheck = validOrdersCount > 0 ? Math.round(totalValidSum / validOrdersCount) : 0;
+
+  const uniqueVisitors = summary.period.uniqueVisitors;
+  const totalViews = summary.period.totalViews;
+  const conversionStr =
+    uniqueVisitors > 0 ? `${((validOrdersCount / uniqueVisitors) * 100).toFixed(1)}%` : '0%';
+
+  const p = summary.period.platforms;
+  const platformParts: string[] = [];
+  if (p.web > 0) platformParts.push(`Сайт: ${p.web}`);
+  if (p.pwa > 0) platformParts.push(`Приложение: ${p.pwa}`);
+  if (p.telegram > 0) platformParts.push(`Telegram: ${p.telegram}`);
+  if (p.max > 0) platformParts.push(`MAX: ${p.max}`);
+
+  const topProducts = (summary.behavior?.topAddedProducts || []).slice(0, 4);
+  const topLines =
+    topProducts.length > 0
+      ? topProducts.map((it, idx) => `${idx + 1}. ${escapeHtml(it.productName)} — ${it.adds} добавл.`)
+      : ['Пока нет добавлений в корзину за период'];
+
+  const text = [
+    `📊 <b>Статистика «ПИКНИК» · ${escapeHtml(range.title)}</b>`,
+    '',
+    `📦 <b>Заказы:</b> ${periodOrders.length} всего`,
+    `• 🏁 Выполнено: <b>${doneOrders.length}</b> (${escapeHtml(formatMoney(doneSum))})`,
+    `• 🚚 В работе: <b>${activeOrders.length}</b> (${escapeHtml(formatMoney(activeSum))})`,
+    cancelledOrders.length > 0 ? `• ❌ Отменено: ${cancelledOrders.length}` : null,
+    `💰 <b>Выручка (без отмен):</b> ${escapeHtml(formatMoney(totalValidSum))}`,
+    avgCheck > 0 ? `🧾 <b>Средний чек:</b> ${escapeHtml(formatMoney(avgCheck))}` : null,
+    '',
+    `👥 <b>Посещаемость:</b>`,
+    `• Уникальных посетителей: <b>${uniqueVisitors}</b>`,
+    `• Просмотров: <b>${totalViews}</b> · Конверсия: <b>${escapeHtml(conversionStr)}</b>`,
+    platformParts.length > 0 ? `• Источники: ${escapeHtml(platformParts.join(' · '))}` : null,
+    `• Сейчас на сайте (~5 мин): <b>${summary.behavior?.activeVisitorsNow.length || 0}</b>`,
+    '',
+    `🛒 <b>Чаще добавляли в корзину:</b>`,
+    ...topLines,
+  ]
+    .filter((v) => v !== null)
+    .join('\n');
+
+  const inline_keyboard = [
+    [
+      { text: period === 'today' ? '• Сегодня •' : 'Сегодня', callback_data: 'adm:stats:today' },
+      { text: period === 'yesterday' ? '• Вчера •' : 'Вчера', callback_data: 'adm:stats:yesterday' },
+    ],
+    [
+      { text: period === 'week' ? '• 7 дней •' : '7 дней', callback_data: 'adm:stats:week' },
+      { text: period === 'month' ? '• 30 дней •' : '30 дней', callback_data: 'adm:stats:month' },
+    ],
+    [
+      { text: '🔄 Обновить', callback_data: `adm:stats:${period}` },
+      { text: '📦 Активные заказы', callback_data: 'adm:orders:active' },
+    ],
+  ];
+
+  await editOrSendTelegramOwnerMessage(token, chatId, text, { inline_keyboard }, editMessageId);
+}
+
+async function sendTelegramOwnerOrders(
+  token: string,
+  chatId: string,
+  mode: 'active' | 'recent',
+  editMessageId?: number,
+): Promise<void> {
+  const db = loadStore();
+  const filtered =
+    mode === 'active'
+      ? db.orders.filter((o) => o.status !== 'Выполнен' && o.status !== 'Завершён' && o.status !== 'Отменён')
+      : db.orders;
+  const list = filtered.slice(0, 8);
+
+  const lines =
+    list.length === 0
+      ? [mode === 'active' ? '🎉 Активных заказов сейчас нет.' : 'Заказов пока нет.']
+      : list.map((o) => {
+          const deliveryShort = o.deliveryType === 'pickup' ? 'Самовывоз' : 'Доставка';
+          return `${getStatusBadge(o.status)} <b>${escapeHtml(o.orderNumber)}</b> · ${escapeHtml(formatMoney(o.total))}\n👤 ${escapeHtml(o.customerName)} · <code>${escapeHtml(o.phone)}</code>\n🚚 ${deliveryShort} · ${escapeHtml(o.deliveryDate)} ${escapeHtml(o.deliverySlot)}`;
+        });
+
+  const text = [
+    mode === 'active'
+      ? `📦 <b>Активные заказы (${filtered.length})</b>`
+      : `🗂 <b>Последние заказы (показано ${list.length} из ${db.orders.length})</b>`,
+    '',
+    ...lines.map((l, idx) => (idx > 0 ? `\n${l}` : l)),
+  ].join('\n');
+
+  const orderButtons: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < Math.min(list.length, 6); i += 2) {
+    const row: Array<{ text: string; callback_data: string }> = [
+      {
+        text: `${list[i].orderNumber} · ${formatMoney(list[i].total)}`,
+        callback_data: `adm:ord:${list[i].id}`,
+      },
+    ];
+    if (list[i + 1]) {
+      row.push({
+        text: `${list[i + 1].orderNumber} · ${formatMoney(list[i + 1].total)}`,
+        callback_data: `adm:ord:${list[i + 1].id}`,
+      });
+    }
+    orderButtons.push(row);
+  }
+
+  const inline_keyboard = [
+    ...orderButtons,
+    [
+      {
+        text: mode === 'active' ? '🗂 Все последние' : '📦 Только активные',
+        callback_data: mode === 'active' ? 'adm:orders:recent' : 'adm:orders:active',
+      },
+      { text: '🔄 Обновить', callback_data: `adm:orders:${mode}` },
+    ],
+  ];
+
+  await editOrSendTelegramOwnerMessage(token, chatId, text, { inline_keyboard }, editMessageId);
+}
+
+async function sendTelegramOwnerOrderCard(
+  token: string,
+  chatId: string,
+  orderId: string,
+  editMessageId?: number,
+): Promise<void> {
+  const db = loadStore();
+  const order = db.orders.find((o) => o.id === orderId);
+  if (!order) {
+    await editOrSendTelegramOwnerMessage(
+      token,
+      chatId,
+      '⚠️ Заказ не найден в базе.',
+      { inline_keyboard: [[{ text: '⬅️ К списку заказов', callback_data: 'adm:orders:active' }]] },
+      editMessageId,
+    );
+    return;
+  }
+
+  const text = buildTelegramOrderText(order);
+  const kb = buildTelegramOrderKeyboard(order);
+  const inline_keyboard = [
+    ...kb.inline_keyboard,
+    [{ text: '⬅️ К списку заказов', callback_data: 'adm:orders:active' }],
+  ];
+
+  await editOrSendTelegramOwnerMessage(token, chatId, text, { inline_keyboard }, editMessageId);
+}
+
+async function sendTelegramOwnerModeControl(
+  token: string,
+  chatId: string,
+  editMessageId?: number,
+): Promise<void> {
+  const db = loadStore();
+  const settings = normalizeSettings(db.settings);
+  const msk = getMoscowDateTimeParts();
+  const mskTimeStr = `${String(msk.hour).padStart(2, '0')}:${String(msk.minute).padStart(2, '0')}`;
+  const cutoff = parseServerTimeHHMM(settings.orderCutoffTime, '18:00');
+  const afterCutoff = msk.hour * 60 + msk.minute >= cutoff.totalMinutes;
+
+  const freeText =
+    settings.freeDeliveryFrom > 0 ? `бесплатно от ${formatMoney(settings.freeDeliveryFrom)}` : 'без порога';
+
+  const text = [
+    `⚙️ <b>Режим работы и управление сайтом</b>`,
+    `🕒 Москва: <b>${mskTimeStr} МСК</b>`,
+    '',
+    `• Приём заказов: <b>${settings.ordersPaused ? '⏸ НА ЭКСТРЕННОЙ ПАУЗЕ' : afterCutoff ? `🌙 Завершён на сегодня (после ${settings.orderCutoffTime})` : '✅ Открыт'}</b>`,
+    settings.ordersPaused ? `• Текст паузы: <i>${escapeHtml(settings.ordersPausedReason)}</i>` : null,
+    `• Часы работы: ${escapeHtml(settings.workHoursLabel)}`,
+    `• Доставка в воскресенье: <b>${settings.sundayDeliveryEnabled ? '✅ Включена' : '❌ Выключена'}</b>`,
+    `• Доставка: от ${escapeHtml(formatMoney(settings.minDeliveryOrder))} · ${escapeHtml(formatMoney(settings.deliveryFee))} (${escapeHtml(freeText)})`,
+    settings.pickupDiscountPercent > 0
+      ? `• Скидка за самовывоз: <b>${settings.pickupDiscountPercent}%</b>`
+      : null,
+    `• Анонс-баннер: <b>${settings.announcementEnabled ? '✅ Включён' : '⚪ Выключен'}</b>`,
+  ]
+    .filter((v) => v !== null)
+    .join('\n');
+
+  const inline_keyboard = [
+    [
+      {
+        text: settings.ordersPaused ? '▶️ Снять экстренную паузу' : '⏸ Включить экстренную паузу',
+        callback_data: settings.ordersPaused ? 'adm:pause:off' : 'adm:pause:on',
+      },
+    ],
+    [
+      {
+        text: settings.announcementEnabled ? '📣 Выключить анонс-баннер' : '📣 Включить анонс-баннер',
+        callback_data: 'adm:ann:toggle',
+      },
+    ],
+    [
+      {
+        text: settings.sundayDeliveryEnabled ? '📅 Доставка в Вс: Выкл' : '📅 Доставка в Вс: Вкл',
+        callback_data: 'adm:sunday:toggle',
+      },
+      { text: '🔄 Обновить', callback_data: 'adm:mode:refresh' },
+    ],
+  ];
+
+  await editOrSendTelegramOwnerMessage(token, chatId, text, { inline_keyboard }, editMessageId);
+}
+
+async function sendTelegramOwnerContestStatus(
+  token: string,
+  chatId: string,
+  editMessageId?: number,
+): Promise<void> {
+  const db = loadStore();
+  const contest = normalizeContestConfig(db.contest);
+  const eligible = getEligibleContestOrders(db, contest);
+  const totalTickets = eligible.reduce((s, e) => s + e.tickets, 0);
+
+  const winnersLines =
+    contest.lastDraw && contest.lastDraw.winners.length > 0
+      ? [
+          '',
+          `🥇 <b>Последний розыгрыш (${contest.lastDraw.winners.length} побед.):</b>`,
+          ...contest.lastDraw.winners.map(
+            (w) => `${w.place}. ${escapeHtml(w.orderNumber)} — ${escapeHtml(w.customerName)} (${escapeHtml(formatMoney(w.total))})`,
+          ),
+        ]
+      : ['','Розыгрыш в этом периоде ещё не проводился.'];
+
+  const text = [
+    `🏆 <b>Конкурс среди покупателей</b>`,
+    `• Статус: <b>${contest.enabled ? '🟢 Включён на сайте' : '⚪ Выключен'}</b>`,
+    `• Название: <b>${escapeHtml(contest.title)}</b>`,
+    `• Даты: ${escapeHtml(contest.startDate)} — ${escapeHtml(contest.endDate)}`,
+    `• Победителей: <b>${contest.winnersCount}</b> · Мин. сумма: ${escapeHtml(formatMoney(contest.minOrderTotal))}`,
+    `• Выполненных заказов в период: <b>${eligible.length}</b> (билетов: <b>${totalTickets}</b>)`,
+    ...winnersLines,
+  ].join('\n');
+
+  const inline_keyboard = [
+    [
+      {
+        text: contest.enabled ? '⚪ Выключить конкурс' : '🟢 Включить конкурс',
+        callback_data: 'adm:contest:toggle',
+      },
+      { text: '🔄 Обновить', callback_data: 'adm:contest:refresh' },
+    ],
+  ];
+
+  await editOrSendTelegramOwnerMessage(token, chatId, text, { inline_keyboard }, editMessageId);
+}
+
 async function processTelegramCallbackQuery(
   cq: TelegramCallbackQuery,
   cfg: { token: string; chatIds: string[] },
@@ -1514,6 +2047,80 @@ async function processTelegramCallbackQuery(
   }
 
   const parts = cq.data.split(':');
+  if (parts[0] === 'adm') {
+    const scope = parts[1] || '';
+    const sub = parts[2] || '';
+    const msgId = cq.message?.message_id;
+    let cbNotice = 'Готово';
+
+    if (scope === 'stats') {
+      const period =
+        sub === 'yesterday' || sub === 'week' || sub === 'month' ? sub : 'today';
+      await sendTelegramOwnerStats(cfg.token, chatId, period, msgId);
+      cbNotice = 'Статистика обновлена';
+    } else if (scope === 'orders') {
+      const mode = sub === 'recent' ? 'recent' : 'active';
+      await sendTelegramOwnerOrders(cfg.token, chatId, mode, msgId);
+      cbNotice = 'Список заказов обновлён';
+    } else if (scope === 'ord' && sub) {
+      await sendTelegramOwnerOrderCard(cfg.token, chatId, sub, msgId);
+      cbNotice = 'Карточка заказа';
+    } else if (scope === 'mode') {
+      await sendTelegramOwnerModeControl(cfg.token, chatId, msgId);
+      cbNotice = 'Статус обновлён';
+    } else if (scope === 'pause') {
+      const db = loadStore();
+      const cur = normalizeSettings(db.settings);
+      cur.ordersPaused = sub === 'on';
+      db.settings = cur;
+      saveStore(db);
+      await sendTelegramOwnerModeControl(cfg.token, chatId, msgId);
+      cbNotice = cur.ordersPaused ? '⏸ Приём заказов на паузе' : '▶️ Приём заказов возобновлён';
+    } else if (scope === 'ann') {
+      const db = loadStore();
+      const cur = normalizeSettings(db.settings);
+      cur.announcementEnabled = !cur.announcementEnabled;
+      db.settings = cur;
+      saveStore(db);
+      await sendTelegramOwnerModeControl(cfg.token, chatId, msgId);
+      cbNotice = cur.announcementEnabled ? '📣 Анонс-баннер включён' : 'Анонс-баннер выключен';
+    } else if (scope === 'sunday') {
+      const db = loadStore();
+      const cur = normalizeSettings(db.settings);
+      cur.sundayDeliveryEnabled = !cur.sundayDeliveryEnabled;
+      db.settings = cur;
+      saveStore(db);
+      await sendTelegramOwnerModeControl(cfg.token, chatId, msgId);
+      cbNotice = cur.sundayDeliveryEnabled ? 'Доставка в воскресенье включена' : 'Доставка в воскресенье выключена';
+    } else if (scope === 'contest') {
+      if (sub === 'toggle') {
+        const db = loadStore();
+        const curContest = normalizeContestConfig(db.contest);
+        curContest.enabled = !curContest.enabled;
+        db.contest = curContest;
+        saveStore(db);
+        cbNotice = curContest.enabled ? '🏆 Конкурс включён' : 'Конкурс выключен';
+      } else {
+        cbNotice = 'Статус конкурса обновлён';
+      }
+      await sendTelegramOwnerContestStatus(cfg.token, chatId, msgId);
+    } else if (scope === 'report') {
+      await sendTelegramDailyReport({ targetChatId: chatId, markAsSent: false });
+      cbNotice = 'Отчёт за день отправлен';
+    }
+
+    await fetch(`https://api.telegram.org/bot${cfg.token}/answerCallbackQuery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        callback_query_id: cq.id,
+        text: cbNotice,
+      }),
+    }).catch(() => {});
+    return;
+  }
+
   if (parts.length < 3 || parts[0] !== 'ord') return;
 
   const action = parts[1];
@@ -1726,6 +2333,7 @@ async function configureTelegramMiniAppMenu(token: string): Promise<void> {
         commands: [
           { command: 'start', description: 'Открыть магазин «ПИКНИК»' },
           { command: 'app', description: 'Запустить мини-приложение' },
+          { command: 'panel', description: 'Кнопки управления и статистика (владельцу)' },
         ],
       }),
     });
@@ -1758,9 +2366,57 @@ async function processTelegramTextMessage(
 
   const trimmed = rawText.trim();
   const cmd = trimmed.split(/\s+/)[0].toLowerCase().split('@')[0];
+  const isOwner = cfg.chatIds.includes(chatId);
 
-  if (cmd === '/start' || cmd === '/app' || cmd === '/shop' || cmd === '/menu') {
+  if (cmd === '/start' || cmd === '/app' || cmd === '/shop' || cmd === '/menu' || cmd === '/panel' || cmd === '/admin') {
     const publicUrl = getPublicAppUrl();
+    if (isOwner && (cmd === '/start' || cmd === '/panel' || cmd === '/admin' || cmd === '/menu')) {
+      const siteBtn = publicUrl
+        ? { text: '🛒 Открыть сайт/приложение', web_app: { url: publicUrl } }
+        : { text: '🌐 Открыть сайт', url: 'https://edaknd.ru' };
+
+      await fetch(`https://api.telegram.org/bot${cfg.token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: [
+            '🛠 <b>Панель управления магазином «ПИКНИК»</b>',
+            '',
+            'Кнопки внизу экрана всегда под рукой: статистика за день/неделю/месяц, активные заказы, отчёт дня, экстренная пауза и конкурс.',
+          ].join('\n'),
+          parse_mode: 'HTML',
+          reply_markup: getOwnerTelegramReplyKeyboard(),
+        }),
+      }).catch(() => {});
+
+      await fetch(`https://api.telegram.org/bot${cfg.token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: '⚡ Быстрый выбор раздела:',
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: '📊 Статистика сегодня', callback_data: 'adm:stats:today' },
+                { text: '📦 Активные заказы', callback_data: 'adm:orders:active' },
+              ],
+              [
+                { text: '⚙️ Режим и пауза', callback_data: 'adm:mode:refresh' },
+                { text: '🏆 Конкурс', callback_data: 'adm:contest:refresh' },
+              ],
+              [siteBtn],
+            ],
+          },
+        }),
+      }).catch(() => {});
+      return;
+    }
+
     const inline_keyboard = publicUrl
       ? [[{ text: '🛒 Открыть магазин «ПИКНИК»', web_app: { url: publicUrl } }]]
       : [[{ text: '🌭 Перейти на edaknd.ru', url: 'https://edaknd.ru' }]];
@@ -1804,10 +2460,32 @@ async function processTelegramTextMessage(
     return;
   }
 
-  if (!cfg.chatIds.includes(chatId)) return;
+  if (!isOwner) return;
 
-  if (trimmed === '/report' || trimmed === '/stats' || trimmed.toLowerCase() === 'отчет' || trimmed.toLowerCase() === 'отчёт') {
+  const lower = trimmed.toLowerCase();
+
+  if (cmd === '/report' || lower === 'отчет' || lower === 'отчёт' || trimmed === '🧾 Итоги дня') {
     await sendTelegramDailyReport({ targetChatId: chatId, markAsSent: false });
+    return;
+  }
+  if (cmd === '/stats' || trimmed === '📊 Статистика сегодня' || lower === 'статистика') {
+    await sendTelegramOwnerStats(cfg.token, chatId, 'today');
+    return;
+  }
+  if (trimmed === '📅 За неделю' || lower === 'неделя') {
+    await sendTelegramOwnerStats(cfg.token, chatId, 'week');
+    return;
+  }
+  if (cmd === '/orders' || trimmed === '📦 Активные заказы' || lower === 'заказы') {
+    await sendTelegramOwnerOrders(cfg.token, chatId, 'active');
+    return;
+  }
+  if (cmd === '/pause' || trimmed === '⚙️ Режим и пауза' || lower === 'режим' || lower === 'пауза') {
+    await sendTelegramOwnerModeControl(cfg.token, chatId);
+    return;
+  }
+  if (cmd === '/contest' || trimmed === '🏆 Конкурс' || lower === 'конкурс') {
+    await sendTelegramOwnerContestStatus(cfg.token, chatId);
     return;
   }
 
@@ -2475,9 +3153,10 @@ function startDailyTelegramReportScheduler(): void {
   const checkAndSend = async () => {
     try {
       const msk = getMoscowDateTimeParts();
-      if (msk.hour < 20) return;
-
       const db = loadStore();
+      const settings = normalizeSettings(db.settings);
+      if (!settings.telegramDailyReportEnabled) return;
+      if (msk.hour < settings.telegramDailyReportHour) return;
       if (db.lastDailyReportDate === msk.dateIso) return;
 
       await sendTelegramDailyReport({ markAsSent: true });
@@ -2522,26 +3201,67 @@ async function startServer() {
   // Store settings update (Admin only)
   app.put('/api/settings', requireAdmin, (req, res) => {
     const db = loadStore();
-    const body = req.body as Partial<StoreSettingsRecord>;
+    const body = (req.body || {}) as Partial<StoreSettingsRecord>;
     const current = normalizeSettings(db.settings);
-    const updated: StoreSettingsRecord = {
-      announcementEnabled:
-        typeof body.announcementEnabled === 'boolean'
-          ? body.announcementEnabled
-          : current.announcementEnabled,
-      announcementText:
-        typeof body.announcementText === 'string' && body.announcementText.trim()
-          ? body.announcementText.trim()
-          : current.announcementText,
-      announcementLinkText:
-        typeof body.announcementLinkText === 'string' && body.announcementLinkText.trim()
-          ? body.announcementLinkText.trim()
-          : current.announcementLinkText,
-      announcementLinkUrl:
-        typeof body.announcementLinkUrl === 'string' && body.announcementLinkUrl.trim()
-          ? body.announcementLinkUrl.trim()
-          : current.announcementLinkUrl,
+    const merged: Partial<StoreSettingsRecord> = {
+      ...current,
+      ...(typeof body.ordersPaused === 'boolean' ? { ordersPaused: body.ordersPaused } : {}),
+      ...(typeof body.ordersPausedReason === 'string' ? { ordersPausedReason: body.ordersPausedReason } : {}),
+      ...(typeof body.workStartTime === 'string' ? { workStartTime: body.workStartTime } : {}),
+      ...(typeof body.workEndTime === 'string' ? { workEndTime: body.workEndTime } : {}),
+      ...(typeof body.orderCutoffTime === 'string' ? { orderCutoffTime: body.orderCutoffTime } : {}),
+      ...(typeof body.workHoursLabel === 'string' ? { workHoursLabel: body.workHoursLabel } : {}),
+      ...(typeof body.deliveryHoursLabel === 'string' ? { deliveryHoursLabel: body.deliveryHoursLabel } : {}),
+      ...(typeof body.sundayDeliveryEnabled === 'boolean'
+        ? { sundayDeliveryEnabled: body.sundayDeliveryEnabled }
+        : {}),
+      ...(Array.isArray(body.deliverySlots) ? { deliverySlots: body.deliverySlots } : {}),
+
+      ...(typeof body.minDeliveryOrder === 'number' ? { minDeliveryOrder: body.minDeliveryOrder } : {}),
+      ...(typeof body.deliveryFee === 'number' ? { deliveryFee: body.deliveryFee } : {}),
+      ...(typeof body.freeDeliveryFrom === 'number' ? { freeDeliveryFrom: body.freeDeliveryFrom } : {}),
+      ...(typeof body.pickupDiscountPercent === 'number'
+        ? { pickupDiscountPercent: body.pickupDiscountPercent }
+        : {}),
+      ...(typeof body.deliveryNote === 'string' ? { deliveryNote: body.deliveryNote } : {}),
+
+      ...(typeof body.allowDelivery === 'boolean' ? { allowDelivery: body.allowDelivery } : {}),
+      ...(typeof body.allowPickup === 'boolean' ? { allowPickup: body.allowPickup } : {}),
+      ...(typeof body.allowCardPayment === 'boolean' ? { allowCardPayment: body.allowCardPayment } : {}),
+      ...(typeof body.allowCashPayment === 'boolean' ? { allowCashPayment: body.allowCashPayment } : {}),
+      ...(typeof body.pickupNote === 'string' ? { pickupNote: body.pickupNote } : {}),
+
+      ...(typeof body.phone === 'string' ? { phone: body.phone } : {}),
+      ...(typeof body.vkUrl === 'string' ? { vkUrl: body.vkUrl } : {}),
+      ...(typeof body.partnerUrl === 'string' ? { partnerUrl: body.partnerUrl } : {}),
+      ...(typeof body.partnerLinkLabel === 'string' ? { partnerLinkLabel: body.partnerLinkLabel } : {}),
+      ...(typeof body.promoNote === 'string' ? { promoNote: body.promoNote } : {}),
+
+      ...(typeof body.telegramNotifyNewOrders === 'boolean'
+        ? { telegramNotifyNewOrders: body.telegramNotifyNewOrders }
+        : {}),
+      ...(typeof body.telegramNotifyStatusChanges === 'boolean'
+        ? { telegramNotifyStatusChanges: body.telegramNotifyStatusChanges }
+        : {}),
+      ...(typeof body.telegramDailyReportEnabled === 'boolean'
+        ? { telegramDailyReportEnabled: body.telegramDailyReportEnabled }
+        : {}),
+      ...(typeof body.telegramDailyReportHour === 'number'
+        ? { telegramDailyReportHour: body.telegramDailyReportHour }
+        : {}),
+
+      ...(typeof body.announcementEnabled === 'boolean'
+        ? { announcementEnabled: body.announcementEnabled }
+        : {}),
+      ...(typeof body.announcementText === 'string' ? { announcementText: body.announcementText } : {}),
+      ...(typeof body.announcementLinkText === 'string'
+        ? { announcementLinkText: body.announcementLinkText }
+        : {}),
+      ...(typeof body.announcementLinkUrl === 'string'
+        ? { announcementLinkUrl: body.announcementLinkUrl }
+        : {}),
     };
+    const updated = normalizeSettings(merged);
     db.settings = updated;
     saveStore(db);
     res.json(updated);
@@ -3936,7 +4656,13 @@ async function startServer() {
       return;
     }
 
-    // Check operating hours in Europe/Moscow: do not accept orders for TODAY after 18:00 MSK
+    const liveSettings = normalizeSettings(db.settings);
+    if (liveSettings.ordersPaused) {
+      res.status(400).json({ error: liveSettings.ordersPausedReason });
+      return;
+    }
+
+    // Check operating hours in Europe/Moscow using configurable cutoff & Sunday rules
     const mskParts = new Intl.DateTimeFormat('en-GB', {
       timeZone: 'Europe/Moscow',
       year: 'numeric',
@@ -3949,6 +4675,7 @@ async function startServer() {
     const mskGet = (t: string) => Number(mskParts.find((p) => p.type === t)?.value || '0');
     const rawMskHour = mskGet('hour');
     const mskHour = rawMskHour === 24 ? 0 : rawMskHour;
+    const mskMinute = mskGet('minute');
     const mskDateIso = `${mskGet('year')}-${String(mskGet('month')).padStart(2, '0')}-${String(mskGet('day')).padStart(2, '0')}`;
     const deliveryDateStr = String(body.deliveryDate || '').trim();
     const isOrderForToday =
@@ -3957,9 +4684,27 @@ async function startServer() {
       deliveryDateStr === mskDateIso;
 
     const deliveryType = body.deliveryType === 'pickup' ? 'pickup' : 'delivery';
+    if (deliveryType === 'delivery' && !liveSettings.allowDelivery) {
+      res.status(400).json({ error: 'Курьерская доставка сейчас временно отключена. Выберите самовывоз.' });
+      return;
+    }
+    if (deliveryType === 'pickup' && !liveSettings.allowPickup) {
+      res.status(400).json({ error: 'Самовывоз сейчас временно отключён. Выберите доставку курьером.' });
+      return;
+    }
 
-    // Disallow Sunday for delivery
-    if (deliveryType === 'delivery') {
+    const paymentMethod = body.paymentMethod === 'cash' ? 'cash' : 'card';
+    if (paymentMethod === 'card' && !liveSettings.allowCardPayment) {
+      res.status(400).json({ error: 'Оплата картой при получении сейчас отключена.' });
+      return;
+    }
+    if (paymentMethod === 'cash' && !liveSettings.allowCashPayment) {
+      res.status(400).json({ error: 'Оплата наличными при получении сейчас отключена.' });
+      return;
+    }
+
+    // Disallow Sunday for delivery unless explicitly enabled in settings
+    if (deliveryType === 'delivery' && !liveSettings.sundayDeliveryEnabled) {
       let isSunday = false;
       const lowerDate = deliveryDateStr.toLowerCase();
       if (
@@ -3983,23 +4728,26 @@ async function startServer() {
       if (isSunday) {
         res.status(400).json({
           error:
-            'По воскресеньям доставка не осуществляется (выходной день). Пожалуйста, выберите доставку на понедельник или другой рабочий день (пн–сб с 10:30 до 18:30)!',
+            'По воскресеньям доставка не осуществляется (выходной день). Пожалуйста, выберите доставку на понедельник или другой рабочий день!',
         });
         return;
       }
     }
 
-    if (mskHour >= 18 && isOrderForToday) {
+    const cutoffInfo = parseServerTimeHHMM(liveSettings.orderCutoffTime, '18:00');
+    const isAfterCutoff = mskHour * 60 + mskMinute >= cutoffInfo.totalMinutes;
+    if (isAfterCutoff && isOrderForToday) {
       const todayNoon = new Date(Date.UTC(mskGet('year'), mskGet('month') - 1, mskGet('day'), 12, 0, 0));
       const nextDayPrompt =
-        deliveryType === 'delivery' && todayNoon.getUTCDay() === 6
+        deliveryType === 'delivery' && !liveSettings.sundayDeliveryEnabled && todayNoon.getUTCDay() === 6
           ? 'Прием заказов на сегодня завершен, а в воскресенье доставки нет. Пожалуйста, выберите дату доставки на понедельник!'
-          : 'Прием заказов на сегодня завершен (работаем до 18:00 МСК). Выберите дату доставки на завтра!';
+          : `Прием заказов на сегодня завершен (работаем до ${liveSettings.orderCutoffTime} МСК). Выберите дату доставки на завтра!`;
       res.status(400).json({
         error: nextDayPrompt,
       });
       return;
     }
+
     const sanitizedItems: OrderItemRecord[] = body.items.map((item) => {
       const liveProduct = db.products.find((p) => p.id === item.productId);
       const matchedVariant =
@@ -4030,13 +4778,22 @@ async function startServer() {
     const subtotal = Math.round(
       sanitizedItems.reduce((sum, it) => sum + it.price * it.quantity, 0),
     );
-    if (deliveryType === 'delivery' && subtotal < 1000) {
-      res.status(400).json({ error: 'Минимальная сумма доставки по городу — 1 000 ₽' });
+    if (deliveryType === 'delivery' && subtotal < liveSettings.minDeliveryOrder) {
+      res.status(400).json({
+        error: `Минимальная сумма доставки по городу — ${formatMoney(liveSettings.minDeliveryOrder)}`,
+      });
       return;
     }
 
-    const deliveryFee = deliveryType === 'pickup' || subtotal >= 1500 ? 0 : 200;
-    const total = subtotal + deliveryFee;
+    const discount =
+      deliveryType === 'pickup' && liveSettings.pickupDiscountPercent > 0
+        ? Math.round((subtotal * liveSettings.pickupDiscountPercent) / 100)
+        : 0;
+    const isFreeDelivery =
+      deliveryType === 'pickup' ||
+      (liveSettings.freeDeliveryFrom > 0 && subtotal >= liveSettings.freeDeliveryFrom);
+    const deliveryFee = isFreeDelivery ? 0 : liveSettings.deliveryFee;
+    const total = Math.max(0, subtotal - discount) + deliveryFee;
 
     const rawCustomerTgId =
       typeof body.customerTelegramChatId === 'string' && body.customerTelegramChatId.trim()
@@ -4077,14 +4834,15 @@ async function startServer() {
       apartment: body.apartment?.trim() || '',
       deliveryDate: body.deliveryDate || '',
       deliveryDateIso: body.deliveryDateIso || '',
-      deliverySlot: body.deliverySlot || '10:30 – 12:30',
-      paymentMethod: body.paymentMethod === 'cash' ? 'cash' : 'card',
-      cashChange: body.paymentMethod === 'cash' && typeof body.cashChange === 'string' ? body.cashChange.trim() : '',
+      deliverySlot: body.deliverySlot || liveSettings.deliverySlots[0] || '10:30 – 12:30',
+      paymentMethod,
+      cashChange: paymentMethod === 'cash' && typeof body.cashChange === 'string' ? body.cashChange.trim() : '',
       comment: body.comment?.trim() || '',
       consentAccepted: true,
       items: sanitizedItems,
       subtotal,
       deliveryFee,
+      ...(discount > 0 ? { discount } : {}),
       total,
       status: 'Новый',
       trackingFinished: false,

@@ -32,6 +32,16 @@ import {
   Newspaper,
   KeyRound,
   ExternalLink,
+  Settings,
+  Clock,
+  Truck,
+  CreditCard,
+  Store,
+  Bell,
+  PauseCircle,
+  PlayCircle,
+  CheckCircle2,
+  Percent,
 } from 'lucide-react';
 import {
   Category,
@@ -46,11 +56,21 @@ import {
   VkPostItem,
   formatPrice,
   formatQuantity,
+  getStoreOpenStatus,
   normalizeSearchText,
+  normalizeStoreSettings,
   pluralizeRu,
 } from '../types/store';
 import { ResilientImage } from './ResilientImage';
 import { DetailedAnalyticsModal } from './DetailedAnalyticsModal';
+
+type SettingsSubTab =
+  | 'hours'
+  | 'delivery'
+  | 'checkout'
+  | 'contacts'
+  | 'notifications'
+  | 'announcement';
 
 interface AdminPanelModalProps {
   isOpen: boolean;
@@ -266,10 +286,18 @@ export function AdminPanelModal({
     }
   }, [onRefreshOrders, fetchAdminAnalytics]);
 
-  // Store settings draft (announcement banner)
-  const [settingsDraft, setSettingsDraft] = useState<StoreSettings>(settings);
+  // Store settings draft & sub-tab
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('hours');
+  const [settingsDraft, setSettingsDraft] = useState<StoreSettings>(() =>
+    normalizeStoreSettings(settings),
+  );
+  const [slotsDraftText, setSlotsDraftText] = useState<string>(() =>
+    normalizeStoreSettings(settings).deliverySlots.join('\n'),
+  );
   useEffect(() => {
-    setSettingsDraft(settings);
+    const normalized = normalizeStoreSettings(settings);
+    setSettingsDraft(normalized);
+    setSlotsDraftText(normalized.deliverySlots.join('\n'));
   }, [settings]);
 
   // Contest / Raffle state
@@ -965,7 +993,13 @@ export function AdminPanelModal({
     }
   };
 
-  const handleSaveSettings = async (nextSettings: StoreSettings) => {
+  const handleSaveSettings = async (
+    nextSettings: StoreSettings,
+    customSuccessMessage?: string,
+  ) => {
+    const normalized = normalizeStoreSettings(nextSettings);
+    setSettingsDraft(normalized);
+    setSlotsDraftText(normalized.deliverySlots.join('\n'));
     setSaving(true);
     setErrorMessage('');
     try {
@@ -973,7 +1007,7 @@ export function AdminPanelModal({
         method: 'PUT',
         credentials: 'include',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(nextSettings),
+        body: JSON.stringify(normalized),
       });
       if (res.status === 401) {
         handleUnauthorized();
@@ -984,11 +1018,7 @@ export function AdminPanelModal({
         throw new Error(err.error || 'Не удалось сохранить настройки');
       }
       await onRefreshStore();
-      notify(
-        nextSettings.announcementEnabled
-          ? 'Анонс-баннер включён на сайте'
-          : 'Анонс-баннер отключён',
-      );
+      notify(customSuccessMessage || 'Настройки магазина сохранены');
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Ошибка сохранения настроек');
     } finally {
@@ -1447,8 +1477,11 @@ export function AdminPanelModal({
                       : 'border-transparent text-white/65 hover:text-white'
                   }`}
                 >
-                  <Megaphone className="w-4 h-4" />
-                  <span>Анонс-баннер</span>
+                  <Settings className="w-4 h-4" />
+                  <span>Настройки</span>
+                  {settingsDraft.ordersPaused && (
+                    <PauseCircle className="w-3.5 h-3.5 text-amber-400" aria-label="Пауза" />
+                  )}
                 </button>
               </div>
 
@@ -2627,140 +2660,1083 @@ export function AdminPanelModal({
                 </div>
               )}
 
-              {tab === 'settings' && (
-                <div className="max-w-2xl space-y-5">
-                  <div className="border border-white/10 rounded-xl p-5 bg-[#171918] space-y-5">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                      <div>
-                        <h3 className="font-display text-lg font-semibold text-white">
-                          Верхний анонс-баннер
-                        </h3>
-                        <p className="text-xs text-white/60 mt-1">
-                          Отображает жёлтую полосу объявления над шапкой сайта для всех посетителей.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => {
-                          const updated = {
-                            ...settingsDraft,
-                            announcementEnabled: !settingsDraft.announcementEnabled,
-                          };
-                          setSettingsDraft(updated);
-                          void handleSaveSettings(updated);
-                        }}
-                        className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
-                          settingsDraft.announcementEnabled
-                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
-                            : 'bg-white/5 text-white/75 border-white/15 hover:border-[#FACC15]/50 hover:text-[#FACC15]'
-                        }`}
-                      >
-                        <span
-                          className={`w-2.5 h-2.5 rounded-full ${
-                            settingsDraft.announcementEnabled ? 'bg-emerald-400' : 'bg-white/40'
-                          }`}
-                        />
-                        <span>
-                          {settingsDraft.announcementEnabled
-                            ? 'Включён на сайте'
-                            : 'Выключен'}
-                        </span>
-                      </button>
+              {tab === 'settings' && (() => {
+                const openStatus = getStoreOpenStatus(settingsDraft);
+                const parsedSlots = slotsDraftText
+                  .split(/\r?\n|,/)
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+                  .slice(0, 12);
+                const subTabs: Array<{
+                  id: SettingsSubTab;
+                  label: string;
+                  icon: typeof Clock;
+                  badge?: string;
+                }> = [
+                  {
+                    id: 'hours',
+                    label: 'Режим работы',
+                    icon: Clock,
+                    badge: settingsDraft.ordersPaused ? 'Пауза' : undefined,
+                  },
+                  { id: 'delivery', label: 'Доставка и скидки', icon: Truck },
+                  { id: 'checkout', label: 'Получение и оплата', icon: CreditCard },
+                  { id: 'contacts', label: 'Контакты и акции', icon: Store },
+                  { id: 'notifications', label: 'Уведомления', icon: Bell },
+                  {
+                    id: 'announcement',
+                    label: 'Анонс-баннер',
+                    icon: Megaphone,
+                    badge: settingsDraft.announcementEnabled ? 'Вкл' : undefined,
+                  },
+                ];
+
+                return (
+                  <div className="max-w-3xl space-y-5">
+                    {/* 6-subtab navigation bar matching screenshot */}
+                    <div className="bg-[#171918] border border-white/10 rounded-2xl p-2 grid grid-cols-2 gap-1.5">
+                      {subTabs.map((item) => {
+                        const Icon = item.icon;
+                        const isActive = settingsSubTab === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => setSettingsSubTab(item.id)}
+                            className={`flex items-center justify-center sm:justify-start gap-2 px-3 py-2.5 rounded-xl text-xs sm:text-sm font-medium transition-colors cursor-pointer ${
+                              isActive
+                                ? 'bg-[#FACC15] text-[#0C0D0D] font-semibold shadow-sm'
+                                : 'text-white/75 hover:text-white hover:bg-white/5'
+                            }`}
+                          >
+                            <Icon className="w-4 h-4 shrink-0" />
+                            <span className="truncate">{item.label}</span>
+                            {item.badge && (
+                              <span
+                                className={`ml-auto text-[10px] font-bold px-1.5 py-0.5 rounded uppercase ${
+                                  isActive
+                                    ? 'bg-[#0C0D0D]/15 text-[#0C0D0D]'
+                                    : item.id === 'hours'
+                                      ? 'bg-amber-500/20 text-amber-300'
+                                      : 'bg-[#FACC15]/20 text-[#FACC15]'
+                                }`}
+                              >
+                                {item.badge}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
 
-                    {settingsDraft.announcementEnabled && (
-                      <div className="rounded-lg overflow-hidden border border-[#FACC15]/40">
-                        <div className="text-[11px] uppercase tracking-wider text-white/55 px-3 py-1 bg-[#0C0D0D]">
-                          Предпросмотр на сайте
+                    {/* Sub-tab 1: Режим работы */}
+                    {settingsSubTab === 'hours' && (
+                      <div className="space-y-4">
+                        <div>
+                          <h3 className="font-display text-xl sm:text-2xl font-bold text-white">
+                            Режим работы и приём заказов
+                          </h3>
+                          <p className="text-xs sm:text-sm text-white/60 mt-1 leading-relaxed">
+                            Управляет часами приёма заказов на сайте, слотами доставки и серверной проверкой (время московское, МСК).
+                          </p>
                         </div>
-                        <div className="bg-gradient-to-r from-[#FACC15] via-[#EAB308] to-[#FACC15] text-[#0C0D0D] px-4 py-2 text-xs font-bold text-center flex items-center justify-center gap-2 flex-wrap">
-                          <span>{settingsDraft.announcementText}</span>
-                          {settingsDraft.announcementLinkUrl && (
-                            <span className="inline-flex items-center gap-1 bg-[#0C0D0D] text-[#FACC15] px-2.5 py-0.5 rounded text-[11px] font-bold">
-                              {settingsDraft.announcementLinkText || 'Подробнее'}
-                            </span>
-                          )}
+
+                        {/* Live Status Card */}
+                        <div className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-3">
+                          <div className="flex items-start gap-2.5">
+                            {openStatus.isPaused ? (
+                              <PauseCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                            ) : (
+                              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                            )}
+                            <div className="min-w-0">
+                              <div className="text-sm sm:text-base font-semibold text-white">
+                                Сейчас на сайте: {openStatus.statusText.toLowerCase()}
+                              </div>
+                              <div className="text-xs text-white/60 font-mono mt-1 tabular-nums">
+                                Москва: {openStatus.mskTimeStr} МСК
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="pt-3 border-t border-white/10">
+                            <div className="text-xs text-white/55">
+                              Как увидят клиенты после сохранения:
+                            </div>
+                            <div className="text-sm font-medium text-white mt-0.5">
+                              {settingsDraft.workHoursLabel} (МСК)
+                            </div>
+                            <div className="text-xs text-white/65 mt-0.5">
+                              Доставка: {settingsDraft.deliveryHoursLabel}
+                            </div>
+                          </div>
                         </div>
+
+                        {/* Emergency Pause Card */}
+                        <div
+                          className={`border rounded-2xl p-4 sm:p-5 space-y-3 ${
+                            settingsDraft.ordersPaused
+                              ? 'border-amber-500/45 bg-amber-500/10'
+                              : 'border-white/15 bg-[#171918]'
+                          }`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="flex items-start gap-2.5">
+                              <PauseCircle
+                                className={`w-5 h-5 shrink-0 mt-0.5 ${
+                                  settingsDraft.ordersPaused ? 'text-amber-400' : 'text-white/70'
+                                }`}
+                              />
+                              <div>
+                                <div className="text-sm font-semibold text-white">
+                                  Экстренная пауза
+                                </div>
+                                <div className="text-xs text-white/65 mt-0.5">
+                                  Мгновенно останавливает оформление новых заказов на сайте и показывает клиентам причину.
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => {
+                                const nextPaused = !settingsDraft.ordersPaused;
+                                const updated = { ...settingsDraft, ordersPaused: nextPaused };
+                                setSettingsDraft(updated);
+                                void handleSaveSettings(
+                                  updated,
+                                  nextPaused
+                                    ? 'Экстренная пауза включена — заказы временно остановлены'
+                                    : 'Приём заказов возобновлён',
+                                );
+                              }}
+                              className={`inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
+                                settingsDraft.ordersPaused
+                                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
+                                  : 'bg-amber-500/15 text-amber-300 border-amber-500/40 hover:bg-amber-500/25'
+                              }`}
+                            >
+                              {settingsDraft.ordersPaused ? (
+                                <>
+                                  <PlayCircle className="w-4 h-4" />
+                                  <span>Возобновить приём</span>
+                                </>
+                              ) : (
+                                <>
+                                  <PauseCircle className="w-4 h-4" />
+                                  <span>Поставить на паузу</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Сообщение для покупателей во время паузы
+                            </label>
+                            <input
+                              type="text"
+                              value={settingsDraft.ordersPausedReason}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  ordersPausedReason: e.target.value,
+                                })
+                              }
+                              placeholder="Приём заказов временно приостановлен. Пожалуйста, попробуйте чуть позже."
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Hours & Slots Form */}
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleSaveSettings(
+                              {
+                                ...settingsDraft,
+                                deliverySlots:
+                                  parsedSlots.length > 0
+                                    ? parsedSlots
+                                    : DEFAULT_STORE_SETTINGS.deliverySlots,
+                              },
+                              'Режим работы и слоты доставки сохранены',
+                            );
+                          }}
+                          className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-4"
+                        >
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                Открытие магазина (МСК)
+                              </label>
+                              <input
+                                type="time"
+                                value={settingsDraft.workStartTime}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    workStartTime: e.target.value,
+                                  })
+                                }
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                Закрытие магазина (МСК)
+                              </label>
+                              <input
+                                type="time"
+                                value={settingsDraft.workEndTime}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    workEndTime: e.target.value,
+                                  })
+                                }
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                Стоп заказов «на сегодня» (МСК)
+                              </label>
+                              <input
+                                type="time"
+                                value={settingsDraft.orderCutoffTime}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    orderCutoffTime: e.target.value,
+                                  })
+                                }
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                Строка графика магазина на сайте
+                              </label>
+                              <input
+                                type="text"
+                                value={settingsDraft.workHoursLabel}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    workHoursLabel: e.target.value,
+                                  })
+                                }
+                                placeholder="Ежедневно с 10:30 до 18:30"
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                Строка графика доставки на сайте
+                              </label>
+                              <input
+                                type="text"
+                                value={settingsDraft.deliveryHoursLabel}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    deliveryHoursLabel: e.target.value,
+                                  })
+                                }
+                                placeholder="Пн–Сб с 10:30 до 18:30 (воскресенье — выходной)"
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10">
+                            <div>
+                              <div className="text-xs sm:text-sm font-medium text-white">
+                                Доставка по воскресеньям
+                              </div>
+                              <div className="text-[11px] text-white/60 mt-0.5">
+                                По умолчанию в воскресенье работает только самовывоз.
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  sundayDeliveryEnabled: !settingsDraft.sundayDeliveryEnabled,
+                                })
+                              }
+                              className={`px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
+                                settingsDraft.sundayDeliveryEnabled
+                                  ? 'bg-[#FACC15] text-[#0C0D0D] border-[#FACC15]'
+                                  : 'bg-[#171918] text-white/75 border-white/15 hover:border-white/30'
+                              }`}
+                            >
+                              {settingsDraft.sundayDeliveryEnabled ? 'Включена' : 'Выходной (выкл)'}
+                            </button>
+                          </div>
+
+                          <div>
+                            <div className="flex items-center justify-between gap-2 mb-1.5">
+                              <label className="text-xs font-medium text-white/75">
+                                Временные слоты доставки (каждый с новой строки)
+                              </label>
+                              <span className="text-[11px] text-white/50 tabular-nums">
+                                Активно слотов: {parsedSlots.length}
+                              </span>
+                            </div>
+                            <textarea
+                              rows={4}
+                              value={slotsDraftText}
+                              onChange={(e) => setSlotsDraftText(e.target.value)}
+                              placeholder={'10:30 – 12:30\n12:30 – 14:30\n14:30 – 16:30\n16:30 – 18:30'}
+                              className="w-full p-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs sm:text-sm text-white font-mono focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+
+                          <div className="flex justify-end pt-1">
+                            <button
+                              type="submit"
+                              disabled={saving}
+                              className="inline-flex items-center gap-2 px-5 h-10 rounded-xl bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                            >
+                              <Check className="w-4 h-4" />
+                              <span>{saving ? 'Сохранение...' : 'Сохранить режим работы'}</span>
+                            </button>
+                          </div>
+                        </form>
                       </div>
                     )}
 
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void handleSaveSettings(settingsDraft);
-                      }}
-                      className="space-y-4 pt-2 border-t border-white/10"
-                    >
-                      <div>
-                        <label className="block text-xs font-medium text-white/75 mb-1.5">
-                          Текст объявления
-                        </label>
-                        <input
-                          type="text"
-                          value={settingsDraft.announcementText}
-                          onChange={(e) =>
-                            setSettingsDraft({
-                              ...settingsDraft,
-                              announcementText: e.target.value,
-                            })
-                          }
-                          placeholder="Например: 🔥 Горячие пельмени и бургеры на edaknd.ru"
-                          className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
-                        />
-                      </div>
+                    {/* Sub-tab 2: Доставка и скидки */}
+                    {settingsSubTab === 'delivery' && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveSettings(
+                            settingsDraft,
+                            'Условия доставки и скидок сохранены',
+                          );
+                        }}
+                        className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-5"
+                      >
+                        <div>
+                          <h3 className="font-display text-xl font-bold text-white">
+                            Доставка и скидки
+                          </h3>
+                          <p className="text-xs sm:text-sm text-white/60 mt-1">
+                            Тарифы сразу обновляются в корзине, блоке доставки и серверном расчёте суммы заказа.
+                          </p>
+                        </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Минимальная сумма доставки (₽)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={50000}
+                              step={50}
+                              value={settingsDraft.minDeliveryOrder}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  minDeliveryOrder: Number(e.target.value) || 0,
+                                })
+                              }
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Стоимость курьерской доставки (₽)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={5000}
+                              step={50}
+                              value={settingsDraft.deliveryFee}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  deliveryFee: Number(e.target.value) || 0,
+                                })
+                              }
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Бесплатная доставка от суммы (₽)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={100000}
+                              step={100}
+                              value={settingsDraft.freeDeliveryFrom}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  freeDeliveryFrom: Number(e.target.value) || 0,
+                                })
+                              }
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                          <div>
+                            <label className="flex items-center gap-1.5 text-xs font-medium text-white/75 mb-1.5">
+                              <Percent className="w-3.5 h-3.5 text-[#FACC15]" />
+                              <span>Скидка на самовывоз (0–30%)</span>
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={30}
+                              step={1}
+                              value={settingsDraft.pickupDiscountPercent}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  pickupDiscountPercent: Math.max(
+                                    0,
+                                    Math.min(30, Number(e.target.value) || 0),
+                                  ),
+                                })
+                              }
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                        </div>
+
                         <div>
                           <label className="block text-xs font-medium text-white/75 mb-1.5">
-                            Текст кнопки
+                            Описание условий доставки на странице сайта
                           </label>
-                          <input
-                            type="text"
-                            value={settingsDraft.announcementLinkText}
+                          <textarea
+                            rows={3}
+                            value={settingsDraft.deliveryNote}
                             onChange={(e) =>
-                              setSettingsDraft({
-                                ...settingsDraft,
-                                announcementLinkText: e.target.value,
-                              })
+                              setSettingsDraft({ ...settingsDraft, deliveryNote: e.target.value })
                             }
-                            placeholder="Перейти на edaknd.ru"
-                            className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            className="w-full p-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
                           />
                         </div>
+
+                        <div className="flex justify-end">
+                          <button
+                            type="submit"
+                            disabled={saving}
+                            className="inline-flex items-center gap-2 px-5 h-10 rounded-xl bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="w-4 h-4" />
+                            <span>{saving ? 'Сохранение...' : 'Сохранить тарифы и скидки'}</span>
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    {/* Sub-tab 3: Получение и оплата */}
+                    {settingsSubTab === 'checkout' && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveSettings(
+                            settingsDraft,
+                            'Способы получения и оплаты сохранены',
+                          );
+                        }}
+                        className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-5"
+                      >
+                        <div>
+                          <h3 className="font-display text-xl font-bold text-white">
+                            Получение и оплата
+                          </h3>
+                          <p className="text-xs sm:text-sm text-white/60 mt-1">
+                            Включайте и отключайте доступные варианты доставки, самовывоза и приёма оплаты.
+                          </p>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (settingsDraft.allowDelivery && !settingsDraft.allowPickup) {
+                                notify('Должен оставаться хотя бы один способ получения');
+                                return;
+                              }
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                allowDelivery: !settingsDraft.allowDelivery,
+                              });
+                            }}
+                            className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                              settingsDraft.allowDelivery
+                                ? 'border-[#FACC15]/50 bg-[#FACC15]/10'
+                                : 'border-white/10 bg-[#0C0D0D] opacity-75'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-semibold text-white">
+                                Курьерская доставка
+                              </span>
+                              <span
+                                className={`text-[11px] font-bold px-2 py-0.5 rounded ${
+                                  settingsDraft.allowDelivery
+                                    ? 'bg-[#FACC15] text-[#0C0D0D]'
+                                    : 'bg-white/10 text-white/65'
+                                }`}
+                              >
+                                {settingsDraft.allowDelivery ? 'Вкл' : 'Выкл'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-white/60 mt-1">Доставка по г. Кандалакша</p>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (settingsDraft.allowPickup && !settingsDraft.allowDelivery) {
+                                notify('Должен оставаться хотя бы один способ получения');
+                                return;
+                              }
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                allowPickup: !settingsDraft.allowPickup,
+                              });
+                            }}
+                            className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                              settingsDraft.allowPickup
+                                ? 'border-[#FACC15]/50 bg-[#FACC15]/10'
+                                : 'border-white/10 bg-[#0C0D0D] opacity-75'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-semibold text-white">
+                                Самовывоз из магазина
+                              </span>
+                              <span
+                                className={`text-[11px] font-bold px-2 py-0.5 rounded ${
+                                  settingsDraft.allowPickup
+                                    ? 'bg-[#FACC15] text-[#0C0D0D]'
+                                    : 'bg-white/10 text-white/65'
+                                }`}
+                              >
+                                {settingsDraft.allowPickup ? 'Вкл' : 'Выкл'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-white/60 mt-1">
+                              ул. Советская, д. 5 и ул. Комсомольская, д. 13А
+                            </p>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (settingsDraft.allowCardPayment && !settingsDraft.allowCashPayment) {
+                                notify('Должен оставаться хотя бы один способ оплаты');
+                                return;
+                              }
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                allowCardPayment: !settingsDraft.allowCardPayment,
+                              });
+                            }}
+                            className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                              settingsDraft.allowCardPayment
+                                ? 'border-[#FACC15]/50 bg-[#FACC15]/10'
+                                : 'border-white/10 bg-[#0C0D0D] opacity-75'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-semibold text-white">
+                                Картой при получении
+                              </span>
+                              <span
+                                className={`text-[11px] font-bold px-2 py-0.5 rounded ${
+                                  settingsDraft.allowCardPayment
+                                    ? 'bg-[#FACC15] text-[#0C0D0D]'
+                                    : 'bg-white/10 text-white/65'
+                                }`}
+                              >
+                                {settingsDraft.allowCardPayment ? 'Вкл' : 'Выкл'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-white/60 mt-1">Терминал у курьера и на кассе</p>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (settingsDraft.allowCashPayment && !settingsDraft.allowCardPayment) {
+                                notify('Должен оставаться хотя бы один способ оплаты');
+                                return;
+                              }
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                allowCashPayment: !settingsDraft.allowCashPayment,
+                              });
+                            }}
+                            className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                              settingsDraft.allowCashPayment
+                                ? 'border-[#FACC15]/50 bg-[#FACC15]/10'
+                                : 'border-white/10 bg-[#0C0D0D] opacity-75'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-semibold text-white">
+                                Наличными при получении
+                              </span>
+                              <span
+                                className={`text-[11px] font-bold px-2 py-0.5 rounded ${
+                                  settingsDraft.allowCashPayment
+                                    ? 'bg-[#FACC15] text-[#0C0D0D]'
+                                    : 'bg-white/10 text-white/65'
+                                }`}
+                              >
+                                {settingsDraft.allowCashPayment ? 'Вкл' : 'Выкл'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-white/60 mt-1">С полем «сдача с суммы»</p>
+                          </button>
+                        </div>
+
                         <div>
                           <label className="block text-xs font-medium text-white/75 mb-1.5">
-                            Ссылка (URL)
+                            Комментарий для самовывоза
                           </label>
-                          <input
-                            type="url"
-                            value={settingsDraft.announcementLinkUrl}
+                          <textarea
+                            rows={2}
+                            value={settingsDraft.pickupNote}
                             onChange={(e) =>
-                              setSettingsDraft({
-                                ...settingsDraft,
-                                announcementLinkUrl: e.target.value,
-                              })
+                              setSettingsDraft({ ...settingsDraft, pickupNote: e.target.value })
                             }
-                            placeholder="https://edaknd.ru"
-                            className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            className="w-full p-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
                           />
                         </div>
-                      </div>
 
-                      <div className="flex justify-end">
-                        <button
-                          type="submit"
-                          disabled={saving}
-                          className="inline-flex items-center gap-2 px-5 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                        <div className="flex justify-end">
+                          <button
+                            type="submit"
+                            disabled={saving}
+                            className="inline-flex items-center gap-2 px-5 h-10 rounded-xl bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="w-4 h-4" />
+                            <span>{saving ? 'Сохранение...' : 'Сохранить способы'}</span>
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    {/* Sub-tab 4: Контакты и акции */}
+                    {settingsSubTab === 'contacts' && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveSettings(
+                            settingsDraft,
+                            'Контакты и промо-блок обновлены',
+                          );
+                        }}
+                        className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-4"
+                      >
+                        <div>
+                          <h3 className="font-display text-xl font-bold text-white">
+                            Контакты и акции
+                          </h3>
+                          <p className="text-xs sm:text-sm text-white/60 mt-1">
+                            Телефон, группа ВКонтакте и партнёрская ссылка обновляются в шапке, подвале и уведомлениях клиентам.
+                          </p>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Контактный телефон
+                            </label>
+                            <input
+                              type="text"
+                              value={settingsDraft.phone}
+                              onChange={(e) =>
+                                setSettingsDraft({ ...settingsDraft, phone: e.target.value })
+                              }
+                              placeholder="+7 (911) 063-47-85"
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Ссылка на группу ВКонтакте
+                            </label>
+                            <input
+                              type="url"
+                              value={settingsDraft.vkUrl}
+                              onChange={(e) =>
+                                setSettingsDraft({ ...settingsDraft, vkUrl: e.target.value })
+                              }
+                              placeholder="https://vk.com/piknik_knd"
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Название партнёрской кнопки в шапке
+                            </label>
+                            <input
+                              type="text"
+                              value={settingsDraft.partnerLinkLabel}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  partnerLinkLabel: e.target.value,
+                                })
+                              }
+                              placeholder="Хот-доги, шаверма"
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              URL партнёрского сайта
+                            </label>
+                            <input
+                              type="url"
+                              value={settingsDraft.partnerUrl}
+                              onChange={(e) =>
+                                setSettingsDraft({ ...settingsDraft, partnerUrl: e.target.value })
+                              }
+                              placeholder="https://edaknd.ru"
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-white/75 mb-1.5">
+                            Промо-заметка в блоке доставки и корзине (необязательно)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={settingsDraft.promoNote}
+                            onChange={(e) =>
+                              setSettingsDraft({ ...settingsDraft, promoNote: e.target.value })
+                            }
+                            placeholder="Например: При заказе от 2 500 ₽ морс в подарок!"
+                            className="w-full p-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                          />
+                        </div>
+
+                        <div className="flex justify-end">
+                          <button
+                            type="submit"
+                            disabled={saving}
+                            className="inline-flex items-center gap-2 px-5 h-10 rounded-xl bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="w-4 h-4" />
+                            <span>{saving ? 'Сохранение...' : 'Сохранить контакты'}</span>
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    {/* Sub-tab 5: Уведомления и Telegram-бот */}
+                    {settingsSubTab === 'notifications' && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveSettings(
+                            settingsDraft,
+                            'Настройки уведомлений Telegram сохранены',
+                          );
+                        }}
+                        className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-5"
+                      >
+                        <div>
+                          <h3 className="font-display text-xl font-bold text-white">
+                            Уведомления и панель в Telegram
+                          </h3>
+                          <p className="text-xs sm:text-sm text-white/60 mt-1">
+                            Управление оповещениями администраторов и ежедневной сводкой в Telegram.
+                          </p>
+                        </div>
+
+                        <div className="space-y-2.5">
+                          <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 cursor-pointer">
+                            <div>
+                              <div className="text-sm font-medium text-white">
+                                Уведомлять о новых заказах в Telegram
+                              </div>
+                              <div className="text-xs text-white/60">
+                                Сообщение с составом и кнопками быстрой смены статуса
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={settingsDraft.telegramNotifyNewOrders}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  telegramNotifyNewOrders: e.target.checked,
+                                })
+                              }
+                              className="w-4 h-4 accent-[#FACC15] cursor-pointer shrink-0"
+                            />
+                          </label>
+
+                          <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 cursor-pointer">
+                            <div>
+                              <div className="text-sm font-medium text-white">
+                                Отправлять клиентам смену статуса в Telegram-миниапп
+                              </div>
+                              <div className="text-xs text-white/60">
+                                Уведомления «Принят», «В сборке», «В доставке», «Выполнен», «Отменён»
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={settingsDraft.telegramNotifyStatusChanges}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  telegramNotifyStatusChanges: e.target.checked,
+                                })
+                              }
+                              className="w-4 h-4 accent-[#FACC15] cursor-pointer shrink-0"
+                            />
+                          </label>
+
+                          <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-3">
+                            <label className="flex items-center justify-between gap-3 cursor-pointer">
+                              <div>
+                                <div className="text-sm font-medium text-white">
+                                  Ежедневный автоматический отчёт в Telegram
+                                </div>
+                                <div className="text-xs text-white/60">
+                                  Итоги по заказам, выручке и посещаемости каждый день
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={settingsDraft.telegramDailyReportEnabled}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    telegramDailyReportEnabled: e.target.checked,
+                                  })
+                                }
+                                className="w-4 h-4 accent-[#FACC15] cursor-pointer shrink-0"
+                              />
+                            </label>
+
+                            {settingsDraft.telegramDailyReportEnabled && (
+                              <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-white/10">
+                                <label className="text-xs text-white/75">
+                                  Час отправки (МСК):
+                                </label>
+                                <select
+                                  value={settingsDraft.telegramDailyReportHour}
+                                  onChange={(e) =>
+                                    setSettingsDraft({
+                                      ...settingsDraft,
+                                      telegramDailyReportHour: Number(e.target.value) || 20,
+                                    })
+                                  }
+                                  className="h-9 px-3 rounded-lg border border-white/15 bg-[#171918] text-xs text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                                >
+                                  {[12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23].map((hr) => (
+                                    <option key={hr} value={hr}>
+                                      {String(hr).padStart(2, '0')}:00 МСК
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="p-3.5 rounded-xl bg-[#FACC15]/10 border border-[#FACC15]/30 text-xs text-white/85 space-y-1.5">
+                          <div className="font-semibold text-[#FACC15]">
+                            Кнопки управления для владельца прямо в Telegram-боте
+                          </div>
+                          <p className="text-white/75 leading-relaxed">
+                            Откройте чат с вашим ботом и отправьте <span className="font-mono text-white">/panel</span> (или <span className="font-mono text-white">/start</span>). Появятся быстрые кнопки: статистика за сегодня/вчера/неделю/месяц, активные заказы с переключением статусов, итоги дня, экстренная пауза и статус розыгрыша. Доступ строго только для чатов владельца.
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => void handleSendDailyTelegramReport()}
+                            className="inline-flex items-center gap-2 px-4 h-10 rounded-xl border border-white/15 bg-[#0C0D0D] text-xs font-semibold text-white hover:border-[#FACC15]/60 hover:text-[#FACC15] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            <span>Отправить отчёт сейчас</span>
+                          </button>
+
+                          <button
+                            type="submit"
+                            disabled={saving}
+                            className="inline-flex items-center gap-2 px-5 h-10 rounded-xl bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="w-4 h-4" />
+                            <span>{saving ? 'Сохранение...' : 'Сохранить уведомления'}</span>
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    {/* Sub-tab 6: Анонс-баннер */}
+                    {settingsSubTab === 'announcement' && (
+                      <div className="border border-white/15 rounded-2xl p-5 bg-[#171918] space-y-5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                          <div>
+                            <h3 className="font-display text-lg font-semibold text-white">
+                              Верхний анонс-баннер
+                            </h3>
+                            <p className="text-xs text-white/60 mt-1">
+                              Отображает жёлтую полосу объявления над шапкой сайта для всех посетителей.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => {
+                              const nextEnabled = !settingsDraft.announcementEnabled;
+                              const updated = {
+                                ...settingsDraft,
+                                announcementEnabled: nextEnabled,
+                              };
+                              setSettingsDraft(updated);
+                              void handleSaveSettings(
+                                updated,
+                                nextEnabled
+                                  ? 'Анонс-баннер включён на сайте'
+                                  : 'Анонс-баннер отключён',
+                              );
+                            }}
+                            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer shrink-0 ${
+                              settingsDraft.announcementEnabled
+                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
+                                : 'bg-white/5 text-white/75 border-white/15 hover:border-[#FACC15]/50 hover:text-[#FACC15]'
+                            }`}
+                          >
+                            {settingsDraft.announcementEnabled ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                            ) : (
+                              <PauseCircle className="w-4 h-4 text-white/50" />
+                            )}
+                            <span>
+                              {settingsDraft.announcementEnabled ? 'Включён на сайте' : 'Выключен'}
+                            </span>
+                          </button>
+                        </div>
+
+                        {settingsDraft.announcementEnabled && (
+                          <div className="rounded-lg overflow-hidden border border-[#FACC15]/40">
+                            <div className="text-[11px] uppercase tracking-wider text-white/55 px-3 py-1 bg-[#0C0D0D]">
+                              Предпросмотр на сайте
+                            </div>
+                            <div className="bg-gradient-to-r from-[#FACC15] via-[#EAB308] to-[#FACC15] text-[#0C0D0D] px-4 py-2 text-xs font-bold text-center flex items-center justify-center gap-2 flex-wrap">
+                              <span>{settingsDraft.announcementText}</span>
+                              {settingsDraft.announcementLinkUrl && (
+                                <span className="inline-flex items-center gap-1 bg-[#0C0D0D] text-[#FACC15] px-2.5 py-0.5 rounded text-[11px] font-bold">
+                                  {settingsDraft.announcementLinkText || 'Подробнее'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleSaveSettings(
+                              settingsDraft,
+                              'Настройки анонс-баннера сохранены',
+                            );
+                          }}
+                          className="space-y-4 pt-2 border-t border-white/10"
                         >
-                          <Check className="w-4 h-4" />
-                          <span>{saving ? 'Сохранение...' : 'Сохранить текст и настройки'}</span>
-                        </button>
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Текст объявления
+                            </label>
+                            <input
+                              type="text"
+                              value={settingsDraft.announcementText}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  announcementText: e.target.value,
+                                })
+                              }
+                              placeholder="Например: 🔥 Горячие пельмени и бургеры на edaknd.ru"
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                Текст кнопки
+                              </label>
+                              <input
+                                type="text"
+                                value={settingsDraft.announcementLinkText}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    announcementLinkText: e.target.value,
+                                  })
+                                }
+                                placeholder="Перейти на edaknd.ru"
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                Ссылка (URL)
+                              </label>
+                              <input
+                                type="url"
+                                value={settingsDraft.announcementLinkUrl}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    announcementLinkUrl: e.target.value,
+                                  })
+                                }
+                                placeholder="https://edaknd.ru"
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex justify-end">
+                            <button
+                              type="submit"
+                              disabled={saving}
+                              className="inline-flex items-center gap-2 px-5 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                            >
+                              <Check className="w-4 h-4" />
+                              <span>{saving ? 'Сохранение...' : 'Сохранить баннер'}</span>
+                            </button>
+                          </div>
+                        </form>
                       </div>
-                    </form>
+                    )}
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {tab === 'contest' && (
                 <div className="max-w-3xl space-y-5">
