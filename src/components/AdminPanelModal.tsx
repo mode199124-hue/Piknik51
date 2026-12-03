@@ -70,7 +70,9 @@ type SettingsSubTab =
   | 'checkout'
   | 'contacts'
   | 'notifications'
-  | 'announcement';
+  | 'announcement'
+  | 'vk'
+  | 'contest';
 
 interface AdminPanelModalProps {
   isOpen: boolean;
@@ -86,7 +88,7 @@ interface AdminPanelModalProps {
   onRefreshVk?: () => Promise<void>;
 }
 
-type AdminTab = 'products' | 'categories' | 'orders' | 'stats' | 'contest' | 'vk' | 'settings';
+type AdminTab = 'products' | 'categories' | 'orders' | 'stats' | 'settings';
 type StatsPreset = 'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom';
 
 interface AdminVkPayload {
@@ -506,14 +508,14 @@ export function AdminPanelModal({
     };
   }, [isOpen, onRefreshOrders, fetchAdminAnalytics, fetchAdminContest, fetchAdminVk]);
 
-  // Keep orders and statistics up to date when viewing Orders, Stats, Contest, or VK tabs
+  // Keep orders, statistics, contest, and VK feed up to date when viewing active tabs
   useEffect(() => {
     if (!isOpen || !authenticated) return;
-    if (tab === 'contest') {
+    if (tab === 'settings' && settingsSubTab === 'contest') {
       void fetchAdminContest(adminTokenRef.current);
       return;
     }
-    if (tab === 'vk') {
+    if (tab === 'settings' && settingsSubTab === 'vk') {
       void fetchAdminVk(adminTokenRef.current);
       return;
     }
@@ -529,7 +531,16 @@ export function AdminPanelModal({
       }
     }, 6000);
     return () => window.clearInterval(timer);
-  }, [isOpen, authenticated, tab, onRefreshOrders, fetchAdminAnalytics, fetchAdminContest, fetchAdminVk]);
+  }, [
+    isOpen,
+    authenticated,
+    tab,
+    settingsSubTab,
+    onRefreshOrders,
+    fetchAdminAnalytics,
+    fetchAdminContest,
+    fetchAdminVk,
+  ]);
 
   // Refresh visit analytics immediately when stats date filter changes
   useEffect(() => {
@@ -1440,33 +1451,6 @@ export function AdminPanelModal({
                 >
                   <BarChart3 className="w-4 h-4" />
                   <span>Статистика</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTab('contest')}
-                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    tab === 'contest'
-                      ? 'border-[#FACC15] text-[#FACC15]'
-                      : 'border-transparent text-white/65 hover:text-white'
-                  }`}
-                >
-                  <Trophy className="w-4 h-4" />
-                  <span>Розыгрыш</span>
-                  {contestDraft?.enabled && (
-                    <span className="w-2 h-2 rounded-full bg-emerald-400" title="Конкурс включён" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTab('vk')}
-                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    tab === 'vk'
-                      ? 'border-[#FACC15] text-[#FACC15]'
-                      : 'border-transparent text-white/65 hover:text-white'
-                  }`}
-                >
-                  <Newspaper className="w-4 h-4" />
-                  <span>ВКонтакте</span>
                 </button>
                 <button
                   type="button"
@@ -2689,11 +2673,23 @@ export function AdminPanelModal({
                     icon: Megaphone,
                     badge: settingsDraft.announcementEnabled ? 'Вкл' : undefined,
                   },
+                  {
+                    id: 'vk',
+                    label: 'ВКонтакте',
+                    icon: Newspaper,
+                    badge: vkDraft?.enabled ? 'Вкл' : undefined,
+                  },
+                  {
+                    id: 'contest',
+                    label: 'Розыгрыши',
+                    icon: Trophy,
+                    badge: contestDraft?.enabled ? 'Вкл' : undefined,
+                  },
                 ];
 
                 return (
                   <div className="max-w-3xl space-y-5">
-                    {/* 6-subtab navigation bar matching screenshot */}
+                    {/* Sub-tabs grid inside Settings */}
                     <div className="bg-[#171918] border border-white/10 rounded-2xl p-2 grid grid-cols-2 gap-1.5">
                       {subTabs.map((item) => {
                         const Icon = item.icon;
@@ -3734,12 +3730,10 @@ export function AdminPanelModal({
                         </form>
                       </div>
                     )}
-                  </div>
-                );
-              })()}
 
-              {tab === 'contest' && (
-                <div className="max-w-3xl space-y-5">
+                    {/* Sub-tab 7: Розыгрыши */}
+                    {settingsSubTab === 'contest' && (
+                      <div className="space-y-5">
                   {contestLoading && !contestDraft ? (
                     <div className="p-8 text-center text-sm text-white/60 bg-[#171918] border border-white/10 rounded-xl">
                       Загрузка настроек конкурса...
@@ -4262,11 +4256,12 @@ export function AdminPanelModal({
                       Не удалось загрузить настройки конкурса.
                     </div>
                   )}
-                </div>
-              )}
+                      </div>
+                    )}
 
-              {tab === 'vk' && (
-                <div className="max-w-3xl space-y-5">
+                    {/* Sub-tab 8: ВКонтакте */}
+                    {settingsSubTab === 'vk' && (
+                      <div className="space-y-5">
                   {vkLoading && !vkDraft ? (
                     <div className="p-8 text-center text-sm text-white/60 bg-[#171918] border border-white/10 rounded-xl">
                       Загрузка настроек ленты ВКонтакте...
@@ -4614,8 +4609,11 @@ export function AdminPanelModal({
                       Не удалось загрузить настройки ВКонтакте.
                     </div>
                   )}
-                </div>
-              )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </>
         )}

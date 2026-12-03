@@ -426,19 +426,18 @@ export default function App() {
     const chosenVariant =
       variant || (product.variants && product.variants.length > 0 ? product.variants[0] : undefined);
     const key = chosenVariant ? `${product.id}__${chosenVariant.id}` : product.id;
-    const unitPrice = chosenVariant ? chosenVariant.price : product.price;
+    const isAlreadyInCart = cartItems.some((item) => item.key === key);
 
-    trackStoreEvent({
-      type: 'add_to_cart',
-      platform: platformSnapshotRef.current,
-      productId: product.id,
-      productName: chosenVariant ? `${product.name} (${chosenVariant.label})` : product.name,
-      categoryId: product.categoryId,
-      categoryName: product.categoryName,
-      quantity: Math.round(qtyToAdd * 10) / 10,
-      unit: product.unit,
-      amount: Math.round(unitPrice * qtyToAdd),
-    });
+    if (!isAlreadyInCart) {
+      trackStoreEvent({
+        type: 'add_to_cart',
+        platform: platformSnapshotRef.current,
+        productId: product.id,
+        productName: chosenVariant ? `${product.name} (${chosenVariant.label})` : product.name,
+        categoryId: product.categoryId,
+        categoryName: product.categoryName,
+      });
+    }
 
     setCartItems((prev) => {
       const existing = prev.find((item) => item.key === key);
@@ -472,20 +471,18 @@ export default function App() {
 
   const handleUpdateQuantity = (key: string, delta: number) => {
     const targetItem = cartItems.find((i) => i.key === key);
-    if (targetItem && delta !== 0) {
-      const unitPrice = getCartItemUnitPrice(targetItem);
-      const absQty = Math.round(Math.abs(delta) * 10) / 10;
-      trackStoreEvent({
-        type: delta > 0 ? 'add_to_cart' : 'remove_from_cart',
-        platform: platformSnapshotRef.current,
-        productId: targetItem.product.id,
-        productName: targetItem.variantLabel
-          ? `${targetItem.product.name} (${targetItem.variantLabel})`
-          : targetItem.product.name,
-        quantity: absQty,
-        unit: targetItem.product.unit,
-        amount: Math.round(unitPrice * absQty),
-      });
+    if (targetItem && delta < 0) {
+      const nextQty = Math.round((targetItem.quantity + delta) * 10) / 10;
+      if (nextQty < 0.09) {
+        trackStoreEvent({
+          type: 'remove_from_cart',
+          platform: platformSnapshotRef.current,
+          productId: targetItem.product.id,
+          productName: targetItem.variantLabel
+            ? `${targetItem.product.name} (${targetItem.variantLabel})`
+            : targetItem.product.name,
+        });
+      }
     }
 
     setCartItems((prev) =>
@@ -502,7 +499,6 @@ export default function App() {
   const handleRemoveItem = (key: string) => {
     const targetItem = cartItems.find((i) => i.key === key);
     if (targetItem) {
-      const unitPrice = getCartItemUnitPrice(targetItem);
       trackStoreEvent({
         type: 'remove_from_cart',
         platform: platformSnapshotRef.current,
@@ -510,9 +506,6 @@ export default function App() {
         productName: targetItem.variantLabel
           ? `${targetItem.product.name} (${targetItem.variantLabel})`
           : targetItem.product.name,
-        quantity: targetItem.quantity,
-        unit: targetItem.product.unit,
-        amount: Math.round(unitPrice * targetItem.quantity),
       });
     }
     setCartItems((prev) => prev.filter((item) => item.key !== key));

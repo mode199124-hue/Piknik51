@@ -2803,6 +2803,9 @@ function computeVisitAnalyticsSummary(
 
   const formatEventDetail = (ev: ActivityEventRecord): string | undefined => {
     if (ev.productName) {
+      if (ev.type === 'add_to_cart' || ev.type === 'remove_from_cart') {
+        return ev.productName;
+      }
       return ev.quantity ? `${ev.productName} × ${ev.quantity}${ev.unit ? ` ${ev.unit}` : ''}` : ev.productName;
     }
     if (ev.query) return `«${ev.query}»`;
@@ -2972,7 +2975,7 @@ function computeVisitAnalyticsSummary(
   const allProductStats = Array.from(productStatsMap.values());
   const topAddedProducts = [...allProductStats]
     .filter((p) => p.adds > 0 || p.removes > 0)
-    .sort((a, b) => b.adds - a.adds || b.totalAmount - a.totalAmount)
+    .sort((a, b) => b.adds - a.adds || a.removes - b.removes)
     .slice(0, 15);
   const topViewedProducts = [...allProductStats]
     .filter((p) => p.views > 0)
@@ -2987,7 +2990,12 @@ function computeVisitAnalyticsSummary(
 
   const recentEvents = [...periodEvents]
     .sort((a, b) => b.ts - a.ts)
-    .slice(0, 100);
+    .slice(0, 100)
+    .map((ev) => {
+      if (ev.type !== 'add_to_cart' && ev.type !== 'remove_from_cart') return ev;
+      const { quantity: _q, unit: _u, amount: _a, ...rest } = ev;
+      return rest;
+    });
 
   return {
     period: {
@@ -4389,6 +4397,7 @@ async function startServer() {
 
     const visitorKey = resolveAnalyticsVisitorKey(req, body?.visitorId);
     const analyticsDb = loadAnalytics();
+    const isCartPositionEvent = evType === 'add_to_cart' || evType === 'remove_from_cart';
     appendActivityEvent(analyticsDb, {
       visitorId: visitorKey,
       platform,
@@ -4397,12 +4406,18 @@ async function startServer() {
       productName: trimOpt(body?.productName, 120),
       categoryId: trimOpt(body?.categoryId, 64),
       categoryName: trimOpt(body?.categoryName, 80),
-      unit: trimOpt(body?.unit, 16),
       query: trimOpt(body?.query, 100),
-      ...(typeof body?.quantity === 'number' && Number.isFinite(body.quantity) && body.quantity > 0
+      ...(!isCartPositionEvent && trimOpt(body?.unit, 16) ? { unit: trimOpt(body?.unit, 16) } : {}),
+      ...(!isCartPositionEvent &&
+      typeof body?.quantity === 'number' &&
+      Number.isFinite(body.quantity) &&
+      body.quantity > 0
         ? { quantity: Math.round(body.quantity * 10) / 10 }
         : {}),
-      ...(typeof body?.amount === 'number' && Number.isFinite(body.amount) && body.amount >= 0
+      ...(!isCartPositionEvent &&
+      typeof body?.amount === 'number' &&
+      Number.isFinite(body.amount) &&
+      body.amount >= 0
         ? { amount: Math.round(body.amount) }
         : {}),
     });

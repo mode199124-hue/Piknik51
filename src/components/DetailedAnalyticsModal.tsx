@@ -23,7 +23,7 @@ import {
   AnalyticsPlatform,
   VisitAnalyticsSummary,
   formatPrice,
-  formatQuantity,
+  pluralizeRu,
 } from '../types/store';
 
 type StatsPreset = 'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom';
@@ -66,11 +66,11 @@ const EVENT_META: Record<
     colorClass: 'text-amber-300 bg-amber-500/10 border-amber-500/30',
   },
   add_to_cart: {
-    label: 'Добавил в корзину',
+    label: 'Добавил позицию',
     colorClass: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/35',
   },
   remove_from_cart: {
-    label: 'Убрал из корзины',
+    label: 'Удалил позицию',
     colorClass: 'text-rose-300 bg-rose-500/10 border-rose-500/30',
   },
   open_cart: {
@@ -513,9 +513,6 @@ export function DetailedAnalyticsModal({
                             {ev.productName && (
                               <span className="font-semibold text-white truncate max-w-[260px] sm:max-w-[360px]">
                                 {ev.productName}
-                                {ev.quantity
-                                  ? ` × ${formatQuantity(ev.quantity, ev.unit)}`
-                                  : ''}
                               </span>
                             )}
                             {ev.query && (
@@ -530,11 +527,14 @@ export function DetailedAnalyticsModal({
                             )}
                           </div>
 
-                          {typeof ev.amount === 'number' && ev.amount > 0 && (
-                            <span className="text-xs font-semibold text-[#FACC15] tabular-nums shrink-0">
-                              {formatPrice(ev.amount)}
-                            </span>
-                          )}
+                          {ev.type !== 'add_to_cart' &&
+                            ev.type !== 'remove_from_cart' &&
+                            typeof ev.amount === 'number' &&
+                            ev.amount > 0 && (
+                              <span className="text-xs font-semibold text-[#FACC15] tabular-nums shrink-0">
+                                {formatPrice(ev.amount)}
+                              </span>
+                            )}
                         </div>
                       );
                     })}
@@ -694,20 +694,16 @@ export function DetailedAnalyticsModal({
                           <div className="font-semibold text-white truncate">
                             {idx + 1}. {p.productName}
                           </div>
-                          <div className="text-[11px] text-white/55 tabular-nums mt-0.5">
-                            Объём: {formatQuantity(p.totalQty, p.unit)}
-                            {p.removes > 0 ? ` · Удалений: ${p.removes}` : ''}
-                          </div>
+                          {p.removes > 0 && (
+                            <div className="text-[11px] text-white/55 tabular-nums mt-0.5">
+                              Удалений позиции: {p.removes}
+                            </div>
+                          )}
                         </div>
                         <div className="text-right shrink-0 tabular-nums">
                           <div className="font-bold text-emerald-300">
-                            +{p.adds} {p.adds === 1 ? 'раз' : 'раза'}
+                            +{p.adds} {pluralizeRu(p.adds, 'раз', 'раза', 'раз')}
                           </div>
-                          {p.totalAmount > 0 && (
-                            <div className="text-[11px] text-[#FACC15]">
-                              {formatPrice(p.totalAmount)}
-                            </div>
-                          )}
                         </div>
                       </div>
                     ))}
