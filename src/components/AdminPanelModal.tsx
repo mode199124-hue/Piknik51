@@ -404,6 +404,68 @@ export function AdminPanelModal({
     [applyVkPayload],
   );
 
+  // MAX notification-only recipient IDs (stored separately from public store settings)
+  const [maxChatIdsDraft, setMaxChatIdsDraft] = useState<string>('');
+  const [maxChatsLoading, setMaxChatsLoading] = useState(false);
+  const [maxDiscoveredChats, setMaxDiscoveredChats] = useState<
+    Array<{ id: string; label: string; kind: 'chat' | 'user' }>
+  >([]);
+  const [maxChatsHint, setMaxChatsHint] = useState<string>('');
+
+  const fetchAdminMaxNotifications = useCallback(async (tokenOverride?: string | null) => {
+    const token = tokenOverride !== undefined ? tokenOverride : adminTokenRef.current;
+    try {
+      const res = await fetch('/api/admin/max-notifications', {
+        credentials: 'include',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { maxChatIds?: string };
+      setMaxChatIdsDraft(typeof data.maxChatIds === 'string' ? data.maxChatIds : '');
+    } catch {
+      // Keep current MAX recipients draft
+    }
+  }, []);
+
+  const handleFindMaxChats = async () => {
+    setMaxChatsLoading(true);
+    setMaxChatsHint('');
+    try {
+      const res = await fetch('/api/admin/max-chats', {
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = (await res.json()) as {
+        configured?: boolean;
+        recipients?: Array<{ id: string; label: string; kind: 'chat' | 'user' }>;
+        error?: string;
+      };
+      if (!data.configured) {
+        setMaxDiscoveredChats([]);
+        setMaxChatsHint(
+          data.error || 'Сначала добавьте MAX_BOT_TOKEN в переменные сервера (из business.max.ru).',
+        );
+        return;
+      }
+      const list = Array.isArray(data.recipients) ? data.recipients : [];
+      setMaxDiscoveredChats(list);
+      if (list.length === 0) {
+        setMaxChatsHint(
+          data.error ||
+            'Пока пусто. Откройте бота в MAX и отправьте ему любое сообщение (или добавьте в нужный чат), затем нажмите кнопку ещё раз.',
+        );
+      }
+    } catch {
+      setMaxChatsHint('Не удалось получить список чатов из MAX');
+    } finally {
+      setMaxChatsLoading(false);
+    }
+  };
+
   const applyStatsPreset = (preset: Exclude<StatsPreset, 'custom'>) => {
     setStatsPreset(preset);
     const range = getPresetRange(preset);
@@ -493,6 +555,7 @@ export function AdminPanelModal({
           );
           void fetchAdminContest(adminTokenRef.current);
           void fetchAdminVk(adminTokenRef.current);
+          void fetchAdminMaxNotifications(adminTokenRef.current);
         }
       })
       .catch(() => {
@@ -506,7 +569,14 @@ export function AdminPanelModal({
     return () => {
       active = false;
     };
-  }, [isOpen, onRefreshOrders, fetchAdminAnalytics, fetchAdminContest, fetchAdminVk]);
+  }, [
+    isOpen,
+    onRefreshOrders,
+    fetchAdminAnalytics,
+    fetchAdminContest,
+    fetchAdminVk,
+    fetchAdminMaxNotifications,
+  ]);
 
   // Keep orders, statistics, contest, and VK feed up to date when viewing active tabs
   useEffect(() => {
@@ -517,6 +587,10 @@ export function AdminPanelModal({
     }
     if (tab === 'settings' && settingsSubTab === 'vk') {
       void fetchAdminVk(adminTokenRef.current);
+      return;
+    }
+    if (tab === 'settings' && settingsSubTab === 'notifications') {
+      void fetchAdminMaxNotifications(adminTokenRef.current);
       return;
     }
     if (tab !== 'orders' && tab !== 'stats') return;
@@ -540,6 +614,7 @@ export function AdminPanelModal({
     fetchAdminAnalytics,
     fetchAdminContest,
     fetchAdminVk,
+    fetchAdminMaxNotifications,
   ]);
 
   // Refresh visit analytics immediately when stats date filter changes
@@ -652,6 +727,7 @@ export function AdminPanelModal({
         fetchAdminAnalytics(statsRangeRef.current.from, statsRangeRef.current.to, nextToken),
         fetchAdminContest(nextToken),
         fetchAdminVk(nextToken),
+        fetchAdminMaxNotifications(nextToken),
       ]);
     } catch {
       setAuthError('Ошибка соединения с сервером');
@@ -3446,21 +3522,41 @@ export function AdminPanelModal({
                     {/* Sub-tab 5: Уведомления и Telegram-бот */}
                     {settingsSubTab === 'notifications' && (
                       <form
-                        onSubmit={(e) => {
+                        onSubmit={async (e) => {
                           e.preventDefault();
-                          void handleSaveSettings(
+                          try {
+                            const maxRes = await fetch('/api/admin/max-notifications', {
+                              method: 'PUT',
+                              credentials: 'include',
+                              headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                              body: JSON.stringify({ maxChatIds: maxChatIdsDraft }),
+                            });
+                            if (maxRes.status === 401) {
+                              handleUnauthorized();
+                              return;
+                            }
+                            if (maxRes.ok) {
+                              const maxData = (await maxRes.json()) as { maxChatIds?: string };
+                              if (typeof maxData.maxChatIds === 'string') {
+                                setMaxChatIdsDraft(maxData.maxChatIds);
+                              }
+                            }
+                          } catch {
+                            // Settings save still reports any fatal error
+                          }
+                          await handleSaveSettings(
                             settingsDraft,
-                            'Настройки уведомлений Telegram сохранены',
+                            'Настройки уведомлений Telegram и MAX сохранены',
                           );
                         }}
                         className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-5"
                       >
                         <div>
                           <h3 className="font-display text-xl font-bold text-white">
-                            Уведомления и панель в Telegram
+                            Уведомления в Telegram и MAX
                           </h3>
                           <p className="text-xs sm:text-sm text-white/60 mt-1">
-                            Управление оповещениями администраторов и ежедневной сводкой в Telegram.
+                            В Telegram — оповещения с кнопками управления. В MAX — только простые уведомления без кнопок и команд.
                           </p>
                         </div>
 
@@ -3556,6 +3652,28 @@ export function AdminPanelModal({
                               </div>
                             )}
                           </div>
+
+                          <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 cursor-pointer">
+                            <div>
+                              <div className="text-sm font-medium text-white">
+                                Напоминать о доставке за 15 минут до времени заказа
+                              </div>
+                              <div className="text-xs text-white/60">
+                                Приходит в MAX и Telegram за 15 мин. до начала выбранного интервала (МСК)
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={settingsDraft.deliveryReminderEnabled}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  deliveryReminderEnabled: e.target.checked,
+                                })
+                              }
+                              className="w-4 h-4 accent-[#FACC15] cursor-pointer shrink-0"
+                            />
+                          </label>
                         </div>
 
                         <div className="p-3.5 rounded-xl bg-[#FACC15]/10 border border-[#FACC15]/30 text-xs text-white/85 space-y-1.5">
@@ -3565,6 +3683,141 @@ export function AdminPanelModal({
                           <p className="text-white/75 leading-relaxed">
                             Откройте чат с вашим ботом и отправьте <span className="font-mono text-white">/panel</span> (или <span className="font-mono text-white">/start</span>). Появятся быстрые кнопки: статистика за сегодня/вчера/неделю/месяц, активные заказы с переключением статусов, итоги дня, экстренная пауза и статус розыгрыша. Доступ строго только для чатов владельца.
                           </p>
+                        </div>
+
+                        <div className="pt-2 border-t border-white/10 space-y-2.5">
+                          <div>
+                            <h4 className="font-display text-base font-bold text-white">
+                              MAX (только уведомления, без отчётов и управления)
+                            </h4>
+                            <p className="text-xs text-white/60 mt-0.5">
+                              Без отчётов и без кнопок управления — только новый заказ, отмена, напоминание о непринятом заказе и за 15 мин. до доставки.
+                            </p>
+                          </div>
+
+                          <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-3">
+                            <label className="flex items-center justify-between gap-3 cursor-pointer">
+                              <div>
+                                <div className="text-sm font-medium text-white">
+                                  Уведомлять в MAX о заказах, отменах и напоминать о непринятых
+                                </div>
+                                <div className="text-xs text-white/60">
+                                  Пришёл заказ, отменён заказ или заказ долго висит в статусе «Новый»
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={settingsDraft.maxNotifyNewOrders}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    maxNotifyNewOrders: e.target.checked,
+                                  })
+                                }
+                                className="w-4 h-4 accent-[#FACC15] cursor-pointer shrink-0"
+                              />
+                            </label>
+
+                            {settingsDraft.maxNotifyNewOrders && (
+                              <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-white/10">
+                                <label className="text-xs text-white/75">
+                                  Напоминать, если заказ не принят через:
+                                </label>
+                                <select
+                                  value={settingsDraft.maxReminderMinutes}
+                                  onChange={(e) =>
+                                    setSettingsDraft({
+                                      ...settingsDraft,
+                                      maxReminderMinutes: Number(e.target.value) || 0,
+                                    })
+                                  }
+                                  className="h-9 px-3 rounded-lg border border-white/15 bg-[#171918] text-xs text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                                >
+                                  <option value={0}>Не напоминать</option>
+                                  <option value={5}>5 минут</option>
+                                  <option value={10}>10 минут</option>
+                                  <option value={15}>15 минут</option>
+                                  <option value={20}>20 минут</option>
+                                  <option value={30}>30 минут</option>
+                                </select>
+                              </div>
+                            )}
+                          </div>
+
+                          <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 cursor-pointer">
+                            <div>
+                              <div className="text-sm font-medium text-white">
+                                Отправлять клиентам смену статуса в MAX-миниапп
+                              </div>
+                              <div className="text-xs text-white/60">
+                                Уведомления «Принят», «В сборке», «В доставке», «Выполнен», «Отменён»
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={settingsDraft.maxNotifyStatusChanges}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  maxNotifyStatusChanges: e.target.checked,
+                                })
+                              }
+                              className="w-4 h-4 accent-[#FACC15] cursor-pointer shrink-0"
+                            />
+                          </label>
+
+                          <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="block text-sm font-medium text-white">
+                                ID получателей в MAX (через запятую)
+                              </label>
+                              <button
+                                type="button"
+                                disabled={maxChatsLoading}
+                                onClick={() => void handleFindMaxChats()}
+                                className="px-3 h-8 rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white/85 hover:border-[#FACC15]/60 hover:text-[#FACC15] disabled:opacity-50 cursor-pointer"
+                              >
+                                {maxChatsLoading ? 'Поиск...' : 'Найти ID из сообщений боту'}
+                              </button>
+                            </div>
+                            <input
+                              type="text"
+                              value={maxChatIdsDraft}
+                              onChange={(e) => setMaxChatIdsDraft(e.target.value)}
+                              placeholder="Например: 12345678, chat:-681234567890"
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#171918] text-xs font-mono text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                            />
+                            {maxDiscoveredChats.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 pt-1">
+                                {maxDiscoveredChats.map((item) => (
+                                  <button
+                                    key={item.id}
+                                    type="button"
+                                    onClick={() => {
+                                      const existing = maxChatIdsDraft
+                                        .split(/[\s,;]+/)
+                                        .map((s) => s.trim())
+                                        .filter(Boolean);
+                                      if (!existing.includes(item.id)) {
+                                        setMaxChatIdsDraft([...existing, item.id].join(', '));
+                                      }
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-[11px] text-[#FACC15] hover:bg-[#FACC15]/20 cursor-pointer"
+                                  >
+                                    + {item.label} ({item.id})
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            {maxChatsHint && (
+                              <p className="text-[11px] text-amber-300/90 leading-relaxed">
+                                {maxChatsHint}
+                              </p>
+                            )}
+                            <p className="text-[11px] text-white/55 leading-relaxed">
+                              Токен бота (MAX_BOT_TOKEN) берётся на business.max.ru → Чат-боты → Настройки и задаётся в переменных сервера. Для получения ID напишите боту в MAX любое сообщение и нажмите «Найти ID из сообщений боту».
+                            </p>
+                          </div>
                         </div>
 
                         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">

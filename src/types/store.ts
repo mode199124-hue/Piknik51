@@ -209,6 +209,10 @@ export interface StoreSettings {
   telegramNotifyStatusChanges: boolean;
   telegramDailyReportEnabled: boolean;
   telegramDailyReportHour: number;
+  maxNotifyNewOrders: boolean;
+  maxNotifyStatusChanges: boolean;
+  maxReminderMinutes: number;
+  deliveryReminderEnabled: boolean;
 
   // Анонс-баннер
   announcementEnabled: boolean;
@@ -460,6 +464,10 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   telegramNotifyStatusChanges: true,
   telegramDailyReportEnabled: true,
   telegramDailyReportHour: 20,
+  maxNotifyNewOrders: true,
+  maxNotifyStatusChanges: true,
+  maxReminderMinutes: 10,
+  deliveryReminderEnabled: true,
 
   announcementEnabled: false,
   announcementText: '🔥 Горячие пельмени, бургеры, хот-доги и шаурма с доставкой в Кандалакше!',
@@ -585,6 +593,13 @@ export function normalizeStoreSettings(raw?: Partial<StoreSettings> | null): Sto
       typeof r.telegramDailyReportHour === 'number' && Number.isFinite(r.telegramDailyReportHour)
         ? Math.max(12, Math.min(23, Math.round(r.telegramDailyReportHour)))
         : DEFAULT_STORE_SETTINGS.telegramDailyReportHour,
+    maxNotifyNewOrders: r.maxNotifyNewOrders !== false,
+    maxNotifyStatusChanges: r.maxNotifyStatusChanges !== false,
+    maxReminderMinutes:
+      typeof r.maxReminderMinutes === 'number' && Number.isFinite(r.maxReminderMinutes)
+        ? Math.max(0, Math.min(120, Math.round(r.maxReminderMinutes)))
+        : DEFAULT_STORE_SETTINGS.maxReminderMinutes,
+    deliveryReminderEnabled: r.deliveryReminderEnabled !== false,
 
     announcementEnabled: r.announcementEnabled === true,
     announcementText:

@@ -125,6 +125,8 @@ export interface OrderRecord {
   cancelledByCustomer?: boolean;
   viewToken?: string;
   telegramMessages?: TelegramMessageRef[];
+  maxReminderSentAt?: string;
+  deliveryReminderSentAt?: string;
   sourcePlatform?: 'telegram' | 'max' | 'web';
   customerTelegramChatId?: string;
   customerMaxChatId?: string;
@@ -324,6 +326,10 @@ export interface StoreSettingsRecord {
   telegramNotifyStatusChanges: boolean;
   telegramDailyReportEnabled: boolean;
   telegramDailyReportHour: number;
+  maxNotifyNewOrders: boolean;
+  maxNotifyStatusChanges: boolean;
+  maxReminderMinutes: number;
+  deliveryReminderEnabled: boolean;
 
   announcementEnabled: boolean;
   announcementText: string;
@@ -365,6 +371,10 @@ const DEFAULT_SETTINGS: StoreSettingsRecord = {
   telegramNotifyStatusChanges: true,
   telegramDailyReportEnabled: true,
   telegramDailyReportHour: 20,
+  maxNotifyNewOrders: true,
+  maxNotifyStatusChanges: true,
+  maxReminderMinutes: 10,
+  deliveryReminderEnabled: true,
 
   announcementEnabled: false,
   announcementText: '🔥 Горячие пельмени, бургеры, хот-доги и шаурма с доставкой в Кандалакше!',
@@ -486,6 +496,7 @@ interface StoreDatabase {
   vkFeed?: VkFeedConfigRecord;
   telegramUpdateOffset?: number;
   lastDailyReportDate?: string;
+  maxAdminChatIds?: string;
   phoneToTelegramChat?: Record<string, string>;
   phoneToMaxChat?: Record<string, string>;
   visitAnalytics?: Record<string, DailyVisitRecord>;
@@ -711,6 +722,13 @@ function normalizeSettings(raw?: Partial<StoreSettingsRecord>): StoreSettingsRec
       typeof r.telegramDailyReportHour === 'number' && Number.isFinite(r.telegramDailyReportHour)
         ? Math.max(12, Math.min(23, Math.round(r.telegramDailyReportHour)))
         : DEFAULT_SETTINGS.telegramDailyReportHour,
+    maxNotifyNewOrders: r.maxNotifyNewOrders !== false,
+    maxNotifyStatusChanges: r.maxNotifyStatusChanges !== false,
+    maxReminderMinutes:
+      typeof r.maxReminderMinutes === 'number' && Number.isFinite(r.maxReminderMinutes)
+        ? Math.max(0, Math.min(120, Math.round(r.maxReminderMinutes)))
+        : DEFAULT_SETTINGS.maxReminderMinutes,
+    deliveryReminderEnabled: r.deliveryReminderEnabled !== false,
 
     announcementEnabled: r.announcementEnabled === true,
     announcementText:
@@ -1422,27 +1440,137 @@ async function sendTelegramMessage(chatId: string, text: string, replyMarkup?: u
   }
 }
 
-async function sendMaxCustomerNotification(chatId: string, text: string): Promise<boolean> {
+function parseChatIdList(raw?: string): string[] {
+  if (!raw || typeof raw !== 'string') return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\s,;]+/)
+        .map((id) => id.trim())
+        .filter((id) => /^(?:(?:chat|user):)?-?\d+$/.test(id)),
+    ),
+  );
+}
+
+function getMaxConfig(db?: StoreDatabase): { token: string; adminRecipientIds: string[] } | null {
+  const token = process.env.MAX_BOT_TOKEN?.trim() || '';
+  if (!token) return null;
+  const adminRecipientIds = Array.from(
+    new Set([
+      ...parseChatIdList(process.env.MAX_CHAT_ID),
+      ...parseChatIdList(db?.maxAdminChatIds),
+    ]),
+  );
+  return { token, adminRecipientIds };
+}
+
+function stripBasicHtml(htmlText: string): string {
+  return htmlText
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+// Notification-only MAX sender: strictly one-way messages with zero keyboards, buttons, or command handlers.
+async function sendMaxMessage(recipientId: string, htmlText: string): Promise<boolean> {
   const maxToken = process.env.MAX_BOT_TOKEN?.trim();
-  if (!maxToken || !chatId) return false;
-  try {
-    const res = await fetch('https://api.max.ru/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${maxToken}`,
-      },
-      signal: AbortSignal.timeout(8000),
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-      }),
-    });
-    return res.ok;
-  } catch (err) {
-    console.error(`Failed to send MAX message to ${chatId}:`, err);
-    return false;
+  const rawTarget = (recipientId || '').trim();
+  if (!maxToken || !rawTarget) return false;
+
+  let paramOrder: Array<'user_id' | 'chat_id'> = ['user_id', 'chat_id'];
+  let cleanId = rawTarget;
+
+  if (rawTarget.startsWith('chat:')) {
+    cleanId = rawTarget.slice(5).trim();
+    paramOrder = ['chat_id'];
+  } else if (rawTarget.startsWith('user:')) {
+    cleanId = rawTarget.slice(5).trim();
+    paramOrder = ['user_id'];
+  } else if (rawTarget.startsWith('-')) {
+    paramOrder = ['chat_id', 'user_id'];
   }
+
+  if (!cleanId) return false;
+
+  const baseUrls = ['https://platform-api2.max.ru/messages', 'https://platform-api.max.ru/messages'];
+
+  for (const paramName of paramOrder) {
+    let sawNetworkFailure = false;
+
+    for (const baseUrl of baseUrls) {
+      const url = `${baseUrl}?${paramName}=${encodeURIComponent(cleanId)}`;
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: maxToken,
+          },
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            text: htmlText,
+            format: 'html',
+          }),
+        });
+
+        if (res.ok) return true;
+
+        if (res.status === 400) {
+          // Retry once as plain text without HTML format in case markup is rejected
+          const plainRes = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: maxToken,
+            },
+            signal: AbortSignal.timeout(8000),
+            body: JSON.stringify({
+              text: stripBasicHtml(htmlText),
+            }),
+          });
+          if (plainRes.ok) return true;
+        }
+
+        const errBody = await res.text().catch(() => '');
+        if (res.status >= 400 && res.status < 500) {
+          // Try next addressing parameter (e.g. user_id <-> chat_id) instead of switching domain
+          console.warn(`MAX API ${res.status} for ${paramName}=${cleanId}: ${errBody.slice(0, 200)}`);
+          break;
+        }
+      } catch (err) {
+        sawNetworkFailure = true;
+        console.error(`MAX request error (${baseUrl}, ${paramName}=${cleanId}):`, err);
+      }
+    }
+
+    if (!sawNetworkFailure && paramOrder.length === 1) {
+      break;
+    }
+  }
+
+  return false;
+}
+
+async function sendMaxCustomerNotification(chatId: string, text: string): Promise<boolean> {
+  return sendMaxMessage(chatId, text);
+}
+
+async function sendMaxOrderNotification(orderId: string): Promise<void> {
+  const db = loadStore();
+  const maxCfg = getMaxConfig(db);
+  if (!maxCfg || maxCfg.adminRecipientIds.length === 0) return;
+
+  const settings = normalizeSettings(db.settings);
+  if (!settings.maxNotifyNewOrders) return;
+
+  const order = db.orders.find((o) => o.id === orderId);
+  if (!order) return;
+
+  const text = buildTelegramOrderText(order);
+  await Promise.all(
+    maxCfg.adminRecipientIds.map((recipientId) => sendMaxMessage(recipientId, text)),
+  );
 }
 
 async function sendCustomerOrderConfirmation(order: OrderRecord): Promise<void> {
@@ -1467,15 +1595,14 @@ async function sendCustomerOrderConfirmation(order: OrderRecord): Promise<void> 
     await sendTelegramMessage(tgChatId, confirmationText);
   }
   if (maxChatId) {
-    await sendMaxCustomerNotification(maxChatId, confirmationText.replace(/<[^>]+>/g, ''));
+    await sendMaxCustomerNotification(maxChatId, confirmationText);
   }
 }
 
 async function notifyCustomerOrderStatusChange(order: OrderRecord): Promise<void> {
   const settings = normalizeSettings(loadStore().settings);
-  if (!settings.telegramNotifyStatusChanges) return;
-  const tgChatId = order.customerTelegramChatId;
-  const maxChatId = order.customerMaxChatId;
+  const tgChatId = settings.telegramNotifyStatusChanges ? order.customerTelegramChatId : undefined;
+  const maxChatId = settings.maxNotifyStatusChanges ? order.customerMaxChatId : undefined;
   if (!tgChatId && !maxChatId) return;
 
   let title = '';
@@ -1530,16 +1657,13 @@ async function notifyCustomerOrderStatusChange(order: OrderRecord): Promise<void
     await sendTelegramMessage(tgChatId, messageText);
   }
   if (maxChatId) {
-    await sendMaxCustomerNotification(maxChatId, messageText.replace(/<[^>]+>/g, ''));
+    await sendMaxCustomerNotification(maxChatId, messageText);
   }
 }
 
-async function sendTelegramCustomerCancellationAlert(order: OrderRecord): Promise<void> {
-  const tg = getTelegramConfig();
-  if (!tg) return;
-
+function buildCustomerCancellationAlertText(order: OrderRecord): string {
   const deliveryLabel = order.deliveryType === 'pickup' ? 'Самовывоз' : 'Доставка по городу';
-  const alertText = [
+  return [
     `🚨 <b>КЛИЕНТ ОТМЕНИЛ ЗАКАЗ ${escapeHtml(order.orderNumber)}</b>`,
     '',
     `👤 <b>Клиент:</b> ${escapeHtml(order.customerName)}`,
@@ -1551,6 +1675,13 @@ async function sendTelegramCustomerCancellationAlert(order: OrderRecord): Promis
     '',
     `⚠️ Покупатель нажал кнопку «Отменить заказ» на сайте.`,
   ].join('\n');
+}
+
+async function sendTelegramCustomerCancellationAlert(order: OrderRecord): Promise<void> {
+  const tg = getTelegramConfig();
+  if (!tg) return;
+
+  const alertText = buildCustomerCancellationAlertText(order);
 
   await Promise.all(
     tg.chatIds.map(async (chatId) => {
@@ -1572,6 +1703,137 @@ async function sendTelegramCustomerCancellationAlert(order: OrderRecord): Promis
   );
 }
 
+function buildAdminOrderCancellationText(order: OrderRecord): string {
+  const deliveryLabel = order.deliveryType === 'pickup' ? 'Самовывоз' : 'Доставка по городу';
+  return [
+    `❌ <b>ЗАКАЗ ${escapeHtml(order.orderNumber)} ОТМЕНЁН</b>`,
+    '',
+    `👤 <b>Клиент:</b> ${escapeHtml(order.customerName)}`,
+    `📞 <b>Телефон:</b> ${escapeHtml(order.phone)}`,
+    `🚚 <b>Способ:</b> ${deliveryLabel}`,
+    `📍 <b>Адрес:</b> ${escapeHtml(order.address)}${order.apartment ? `, ${escapeHtml(order.apartment)}` : ''}`,
+    `📅 <b>Дата и время:</b> ${escapeHtml(order.deliveryDate)} · ${escapeHtml(order.deliverySlot)}`,
+    `💰 <b>Сумма заказа:</b> ${escapeHtml(formatMoney(order.total))}`,
+  ].join('\n');
+}
+
+function buildMaxOrderReminderText(order: OrderRecord, elapsedMinutes: number): string {
+  const deliveryLabel = order.deliveryType === 'pickup' ? 'Самовывоз' : 'Доставка по городу';
+  return [
+    `⏰ <b>НАПОМИНАНИЕ: заказ ${escapeHtml(order.orderNumber)} ещё не принят (${elapsedMinutes} мин.)</b>`,
+    '',
+    `Статус до сих пор: 🆕 <b>Новый</b>`,
+    `👤 <b>Клиент:</b> ${escapeHtml(order.customerName)}`,
+    `📞 <b>Телефон:</b> ${escapeHtml(order.phone)}`,
+    `🚚 <b>Способ:</b> ${deliveryLabel}`,
+    `📍 <b>Адрес:</b> ${escapeHtml(order.address)}${order.apartment ? `, ${escapeHtml(order.apartment)}` : ''}`,
+    `📅 <b>Дата и время:</b> ${escapeHtml(order.deliveryDate)} · ${escapeHtml(order.deliverySlot)}`,
+    `💰 <b>Итого: ${escapeHtml(formatMoney(order.total))}</b>`,
+  ].join('\n');
+}
+
+const RU_MONTH_GENITIVE_MAP: Record<string, number> = {
+  января: 1,
+  февраля: 2,
+  марта: 3,
+  апреля: 4,
+  мая: 5,
+  июня: 6,
+  июля: 7,
+  августа: 8,
+  сентября: 9,
+  октября: 10,
+  ноября: 11,
+  декабря: 12,
+};
+
+function resolveOrderSlotStartUtcMs(order: OrderRecord): number | null {
+  const slotMatch = String(order.deliverySlot || '').match(/(\d{1,2})[:.](\d{2})/);
+  if (!slotMatch) return null;
+  const hour = Number(slotMatch[1]);
+  const minute = Number(slotMatch[2]);
+  if (!Number.isFinite(hour) || !Number.isFinite(minute) || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    return null;
+  }
+
+  let dateIso = '';
+  const rawIso = String(order.deliveryDateIso || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(rawIso)) {
+    dateIso = rawIso;
+  } else {
+    const createdDate = new Date(order.createdAt);
+    const baseParts = getMoscowDateTimeParts(Number.isNaN(createdDate.getTime()) ? new Date() : createdDate);
+    const rawDate = String(order.deliveryDate || '').trim().toLowerCase();
+    if (rawDate.startsWith('сегодня')) {
+      dateIso = baseParts.dateIso;
+    } else if (rawDate.startsWith('завтра')) {
+      const [y, m, d] = baseParts.dateIso.split('-').map(Number);
+      const nextDt = new Date(Date.UTC(y, m - 1, d + 1, 12, 0, 0));
+      dateIso = `${nextDt.getUTCFullYear()}-${String(nextDt.getUTCMonth() + 1).padStart(2, '0')}-${String(nextDt.getUTCDate()).padStart(2, '0')}`;
+    } else {
+      const ruMatch = rawDate.match(/(\d{1,2})\s+([а-яё]+)/i);
+      if (ruMatch) {
+        const dayNum = Number(ruMatch[1]);
+        const monthNum = RU_MONTH_GENITIVE_MAP[ruMatch[2].toLowerCase()];
+        if (dayNum >= 1 && dayNum <= 31 && monthNum) {
+          const [baseYear, baseMonth] = baseParts.dateIso.split('-').map(Number);
+          const yearNum = monthNum < baseMonth - 1 ? baseYear + 1 : baseYear;
+          dateIso = `${yearNum}-${String(monthNum).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+        }
+      }
+    }
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return null;
+  const [year, month, day] = dateIso.split('-').map(Number);
+  // Europe/Moscow is permanently UTC+3 (no DST)
+  return Date.UTC(year, month - 1, day, hour - 3, minute, 0);
+}
+
+function buildPreDeliveryReminderText(order: OrderRecord, minutesLeft: number): string {
+  const isPickup = order.deliveryType === 'pickup';
+  const deliveryLabel = isPickup ? 'Самовывоз' : 'Доставка по городу';
+  const timingLabel = minutesLeft > 0 ? `через ${minutesLeft} мин.` : 'время слота уже наступило';
+  const header = isPickup
+    ? `📦 <b>НАПОМИНАНИЕ О САМОВЫВОЗЕ (${timingLabel}): заказ ${escapeHtml(order.orderNumber)}</b>`
+    : `🚚 <b>НАПОМИНАНИЕ О ДОСТАВКЕ (${timingLabel}): заказ ${escapeHtml(order.orderNumber)}</b>`;
+
+  return [
+    header,
+    '',
+    `📌 <b>Статус сейчас:</b> ${escapeHtml(getStatusBadge(order.status))}`,
+    `⏰ <b>Время заказа:</b> ${escapeHtml(order.deliveryDate)} · ${escapeHtml(order.deliverySlot)}`,
+    `👤 <b>Клиент:</b> ${escapeHtml(order.customerName)}`,
+    `📞 <b>Телефон:</b> ${escapeHtml(order.phone)}`,
+    `🚚 <b>Способ:</b> ${deliveryLabel}`,
+    `📍 <b>Адрес:</b> ${escapeHtml(order.address)}${order.apartment ? `, ${escapeHtml(order.apartment)}` : ''}`,
+    order.comment ? `💬 <b>Комментарий:</b> ${escapeHtml(order.comment)}` : null,
+    `💰 <b>Итого: ${escapeHtml(formatMoney(order.total))}</b>`,
+  ]
+    .filter((v) => v !== null)
+    .join('\n');
+}
+
+async function sendMaxCancellationAlert(
+  order: OrderRecord,
+  actor: 'customer' | 'admin' = 'customer',
+): Promise<void> {
+  const db = loadStore();
+  const settings = normalizeSettings(db.settings);
+  if (!settings.maxNotifyNewOrders) return;
+  const maxCfg = getMaxConfig(db);
+  if (!maxCfg || maxCfg.adminRecipientIds.length === 0) return;
+
+  const alertText =
+    actor === 'customer'
+      ? buildCustomerCancellationAlertText(order)
+      : buildAdminOrderCancellationText(order);
+
+  await Promise.all(
+    maxCfg.adminRecipientIds.map((recipientId) => sendMaxMessage(recipientId, alertText)),
+  );
+}
+
 async function notifyCustomerPriceChange(order: OrderRecord, oldTotal: number): Promise<void> {
   const tgChatId = order.customerTelegramChatId;
   const maxChatId = order.customerMaxChatId;
@@ -1590,7 +1852,7 @@ async function notifyCustomerPriceChange(order: OrderRecord, oldTotal: number): 
     await sendTelegramMessage(tgChatId, messageText);
   }
   if (maxChatId) {
-    await sendMaxCustomerNotification(maxChatId, messageText.replace(/<[^>]+>/g, ''));
+    await sendMaxCustomerNotification(maxChatId, messageText);
   }
 }
 
@@ -2229,6 +2491,9 @@ async function processTelegramCallbackQuery(
     broadcastOrderUpdate(updatedOrder.id);
     if (prevStatus !== nextStatus) {
       void notifyCustomerOrderStatusChange(updatedOrder);
+      if (nextStatus === 'Отменён') {
+        void sendMaxCancellationAlert(updatedOrder, 'admin');
+      }
     }
   } else if (cq.message?.message_id) {
     // Order was not found in db.orders (e.g., older wiped record) -> always allow force completion/closing in Telegram
@@ -2677,6 +2942,7 @@ async function notifyNewOrder(order: OrderRecord): Promise<void> {
     startTelegramCallbackPoller();
     await Promise.allSettled([
       sendTelegramOrderNotification(order.id),
+      sendMaxOrderNotification(order.id),
       sendCustomerOrderConfirmation(order),
     ]);
   } catch (err) {
@@ -3179,8 +3445,128 @@ function startDailyTelegramReportScheduler(): void {
   }, 30000);
 }
 
+let maxReminderSchedulerStarted = false;
+
+function startMaxOrderReminderScheduler(): void {
+  if (maxReminderSchedulerStarted) return;
+  maxReminderSchedulerStarted = true;
+
+  const checkAndRemind = async () => {
+    try {
+      const db = loadStore();
+      const settings = normalizeSettings(db.settings);
+      const maxCfg = getMaxConfig(db);
+      const tg = getTelegramConfig();
+      const canSendMax = Boolean(
+        settings.maxNotifyNewOrders && maxCfg && maxCfg.adminRecipientIds.length > 0,
+      );
+      const canSendTg = Boolean(settings.telegramNotifyNewOrders && tg);
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      const unacceptedDue: Array<{ order: OrderRecord; elapsedMin: number }> = [];
+      const deliveryDue: Array<{ order: OrderRecord; minutesLeft: number }> = [];
+
+      // 1. Unaccepted order reminder in MAX
+      if (canSendMax && settings.maxReminderMinutes > 0) {
+        const thresholdMs = settings.maxReminderMinutes * 60 * 1000;
+        const maxWindowMs = 180 * 60 * 1000; // Ignore historical orders older than 3h
+
+        for (const order of db.orders) {
+          if (order.status !== 'Новый' || order.maxReminderSentAt) continue;
+          const createdMs = Date.parse(order.createdAt);
+          if (Number.isNaN(createdMs)) continue;
+          const ageMs = nowMs - createdMs;
+          if (ageMs >= thresholdMs && ageMs <= maxWindowMs) {
+            order.maxReminderSentAt = nowIso;
+            unacceptedDue.push({
+              order,
+              elapsedMin: Math.max(settings.maxReminderMinutes, Math.round(ageMs / 60000)),
+            });
+          }
+        }
+      }
+
+      // 2. 15-minute pre-delivery / pre-pickup reminder (MAX & Telegram)
+      if (settings.deliveryReminderEnabled && (canSendMax || canSendTg)) {
+        const leadMs = 15 * 60 * 1000;
+        const graceAfterStartMs = 10 * 60 * 1000;
+        const minOrderAgeBeforeSlotMs = 17 * 60 * 1000;
+
+        for (const order of db.orders) {
+          if (
+            order.deliveryReminderSentAt ||
+            order.status === 'Выполнен' ||
+            order.status === 'Завершён' ||
+            order.status === 'Отменён'
+          ) {
+            continue;
+          }
+
+          const slotStartUtcMs = resolveOrderSlotStartUtcMs(order);
+          if (!slotStartUtcMs) continue;
+
+          const createdMs = Date.parse(order.createdAt);
+          if (!Number.isNaN(createdMs) && createdMs > slotStartUtcMs - minOrderAgeBeforeSlotMs) {
+            // Order was placed less than 17 mins before/after slot start — skip redundant immediate alert
+            continue;
+          }
+
+          if (nowMs >= slotStartUtcMs - leadMs && nowMs <= slotStartUtcMs + graceAfterStartMs) {
+            order.deliveryReminderSentAt = nowIso;
+            deliveryDue.push({
+              order,
+              minutesLeft: Math.max(0, Math.round((slotStartUtcMs - nowMs) / 60000)),
+            });
+          }
+        }
+      }
+
+      if (unacceptedDue.length === 0 && deliveryDue.length === 0) return;
+      saveStore(db);
+
+      for (const item of unacceptedDue) {
+        if (!maxCfg) continue;
+        const text = buildMaxOrderReminderText(item.order, item.elapsedMin);
+        await Promise.all(
+          maxCfg.adminRecipientIds.map((recipientId) => sendMaxMessage(recipientId, text)),
+        );
+      }
+
+      for (const item of deliveryDue) {
+        const text = buildPreDeliveryReminderText(item.order, item.minutesLeft);
+        const sends: Promise<unknown>[] = [];
+        if (canSendMax && maxCfg) {
+          sends.push(
+            ...maxCfg.adminRecipientIds.map((recipientId) => sendMaxMessage(recipientId, text)),
+          );
+        }
+        if (canSendTg && tg) {
+          sends.push(
+            ...tg.chatIds.map((chatId) => sendTelegramMessage(chatId, text)),
+          );
+        }
+        await Promise.allSettled(sends);
+      }
+    } catch (err) {
+      console.error('Order reminder scheduler error:', err);
+    }
+  };
+
+  setInterval(() => {
+    void checkAndRemind();
+  }, 30000);
+}
+
 function sanitizePublicOrder(order: OrderRecord) {
-  const { viewToken: _vt, telegramMessages: _tm, ...safe } = order;
+  const {
+    viewToken: _vt,
+    telegramMessages: _tm,
+    maxReminderSentAt: _mr,
+    deliveryReminderSentAt: _dr,
+    ...safe
+  } = order;
   return safe;
 }
 
@@ -3257,6 +3643,18 @@ async function startServer() {
       ...(typeof body.telegramDailyReportHour === 'number'
         ? { telegramDailyReportHour: body.telegramDailyReportHour }
         : {}),
+      ...(typeof body.maxNotifyNewOrders === 'boolean'
+        ? { maxNotifyNewOrders: body.maxNotifyNewOrders }
+        : {}),
+      ...(typeof body.maxNotifyStatusChanges === 'boolean'
+        ? { maxNotifyStatusChanges: body.maxNotifyStatusChanges }
+        : {}),
+      ...(typeof body.maxReminderMinutes === 'number'
+        ? { maxReminderMinutes: body.maxReminderMinutes }
+        : {}),
+      ...(typeof body.deliveryReminderEnabled === 'boolean'
+        ? { deliveryReminderEnabled: body.deliveryReminderEnabled }
+        : {}),
 
       ...(typeof body.announcementEnabled === 'boolean'
         ? { announcementEnabled: body.announcementEnabled }
@@ -3273,6 +3671,103 @@ async function startServer() {
     db.settings = updated;
     saveStore(db);
     res.json(updated);
+  });
+
+  app.get('/api/admin/max-notifications', requireAdmin, (_req, res) => {
+    const db = loadStore();
+    res.json({
+      maxChatIds: typeof db.maxAdminChatIds === 'string' ? db.maxAdminChatIds : '',
+    });
+  });
+
+  app.put('/api/admin/max-notifications', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const body = (req.body || {}) as { maxChatIds?: unknown };
+    const sanitized = parseChatIdList(typeof body.maxChatIds === 'string' ? body.maxChatIds : '')
+      .slice(0, 20)
+      .join(', ');
+    db.maxAdminChatIds = sanitized;
+    saveStore(db);
+    res.json({ maxChatIds: sanitized });
+  });
+
+  app.get('/api/admin/max-chats', requireAdmin, async (_req, res) => {
+    const token = process.env.MAX_BOT_TOKEN?.trim() || '';
+    if (!token) {
+      res.json({
+        configured: false,
+        recipients: [],
+        error: 'На сервере не задан MAX_BOT_TOKEN',
+      });
+      return;
+    }
+
+    const recipientsMap = new Map<string, { id: string; label: string; kind: 'chat' | 'user' }>();
+    const hosts = ['https://platform-api2.max.ru', 'https://platform-api.max.ru'];
+    let fetched = false;
+
+    for (const host of hosts) {
+      try {
+        const resp = await fetch(`${host}/updates?limit=50&timeout=0`, {
+          headers: { Authorization: token },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!resp.ok) continue;
+        fetched = true;
+        const json = (await resp.json()) as {
+          updates?: Array<{
+            chat_id?: number | string;
+            chat?: { chat_id?: number | string; title?: string; type?: string };
+            user?: { user_id?: number | string; name?: string; username?: string };
+            message?: {
+              sender?: { user_id?: number | string; name?: string; username?: string };
+              recipient?: { chat_id?: number | string; chat_type?: string };
+            };
+          }>;
+        };
+
+        for (const upd of json.updates || []) {
+          const chatId = upd.chat_id ?? upd.chat?.chat_id ?? upd.message?.recipient?.chat_id;
+          const chatTitle = upd.chat?.title;
+          const chatType = upd.chat?.type || upd.message?.recipient?.chat_type;
+          const userObj = upd.user || upd.message?.sender;
+          const userId = userObj?.user_id;
+          const userLabel = [userObj?.name, userObj?.username ? `@${userObj.username}` : '']
+            .filter(Boolean)
+            .join(' ');
+
+          if (chatId !== undefined && chatId !== null && chatType !== 'dialog') {
+            const idStr = `chat:${String(chatId)}`;
+            if (!recipientsMap.has(idStr)) {
+              recipientsMap.set(idStr, {
+                id: idStr,
+                label: chatTitle ? `${chatTitle} (чат)` : `Чат ${String(chatId)}`,
+                kind: 'chat',
+              });
+            }
+          }
+          if (userId !== undefined && userId !== null) {
+            const idStr = String(userId);
+            if (!recipientsMap.has(idStr)) {
+              recipientsMap.set(idStr, {
+                id: idStr,
+                label: userLabel || `Пользователь ${idStr}`,
+                kind: 'user',
+              });
+            }
+          }
+        }
+        break;
+      } catch {
+        // Try fallback host
+      }
+    }
+
+    res.json({
+      configured: true,
+      recipients: Array.from(recipientsMap.values()),
+      ...(!fetched ? { error: 'Не удалось связаться с API MAX' } : {}),
+    });
   });
 
   async function sendTelegramContestDrawReport(draw: ContestDrawHistoryRecord): Promise<number> {
@@ -4644,9 +5139,10 @@ async function startServer() {
     saveStore(db);
     broadcastOrderUpdate(db.orders[idx].id);
 
-    // Send a SEPARATE Telegram message alerting admins, and also update the original order card
+    // Send separate alerts to Telegram & MAX admins, and update the original Telegram order card
     await Promise.allSettled([
       sendTelegramCustomerCancellationAlert(db.orders[idx]),
+      sendMaxCancellationAlert(db.orders[idx], 'customer'),
       syncTelegramOrderMessages(db.orders[idx]),
     ]);
     void notifyCustomerOrderStatusChange(db.orders[idx]);
@@ -4958,6 +5454,9 @@ async function startServer() {
       await syncTelegramOrderMessages(db.orders[idx]);
       if (status && status !== prevStatus) {
         void notifyCustomerOrderStatusChange(db.orders[idx]);
+        if (status === 'Отменён') {
+          void sendMaxCancellationAlert(db.orders[idx], 'admin');
+        }
       }
       if (typeof total === 'number' && Math.round(total) !== prevTotal) {
         void notifyCustomerPriceChange(db.orders[idx], prevTotal);
@@ -5061,6 +5560,7 @@ async function startServer() {
     console.log(`Piknik51 server running on http://0.0.0.0:${PORT}`);
     startTelegramCallbackPoller();
     startDailyTelegramReportScheduler();
+    startMaxOrderReminderScheduler();
   });
 }
 
