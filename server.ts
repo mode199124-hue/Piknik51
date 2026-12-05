@@ -138,6 +138,7 @@ interface AuthConfig {
   passwordSalt?: string;
   passwordHash?: string;
   vkServiceToken?: string;
+  maxBotToken?: string;
 }
 
 function loadAuthConfig(): AuthConfig {
@@ -150,6 +151,7 @@ function loadAuthConfig(): AuthConfig {
           passwordSalt: parsed.passwordSalt,
           passwordHash: parsed.passwordHash,
           vkServiceToken: typeof parsed.vkServiceToken === 'string' ? parsed.vkServiceToken : undefined,
+          maxBotToken: typeof parsed.maxBotToken === 'string' ? parsed.maxBotToken : undefined,
         };
       }
     } catch {
@@ -1452,8 +1454,33 @@ function parseChatIdList(raw?: string): string[] {
   );
 }
 
+function getMaxBotTokenInfo(): {
+  token: string;
+  hasToken: boolean;
+  source: 'env' | 'saved' | 'none';
+  maskedToken: string;
+} {
+  const auth = loadAuthConfig();
+  const savedToken = auth.maxBotToken?.trim() || '';
+  const envToken = process.env.MAX_BOT_TOKEN?.trim() || '';
+  const token = savedToken || envToken;
+  const source: 'env' | 'saved' | 'none' = savedToken ? 'saved' : envToken ? 'env' : 'none';
+  const maskedToken =
+    token.length >= 10
+      ? `${token.slice(0, 4)}••••${token.slice(-4)}`
+      : token
+        ? '••••'
+        : '';
+  return {
+    token,
+    hasToken: Boolean(token),
+    source,
+    maskedToken,
+  };
+}
+
 function getMaxConfig(db?: StoreDatabase): { token: string; adminRecipientIds: string[] } | null {
-  const token = process.env.MAX_BOT_TOKEN?.trim() || '';
+  const token = getMaxBotTokenInfo().token;
   if (!token) return null;
   const adminRecipientIds = Array.from(
     new Set([
@@ -1474,7 +1501,7 @@ function stripBasicHtml(htmlText: string): string {
 
 // Notification-only MAX sender: strictly one-way messages with zero keyboards, buttons, or command handlers.
 async function sendMaxMessage(recipientId: string, htmlText: string): Promise<boolean> {
-  const maxToken = process.env.MAX_BOT_TOKEN?.trim();
+  const maxToken = getMaxBotTokenInfo().token;
   const rawTarget = (recipientId || '').trim();
   if (!maxToken || !rawTarget) return false;
 
@@ -3468,8 +3495,8 @@ function startMaxOrderReminderScheduler(): void {
       const unacceptedDue: Array<{ order: OrderRecord; elapsedMin: number }> = [];
       const deliveryDue: Array<{ order: OrderRecord; minutesLeft: number }> = [];
 
-      // 1. Unaccepted order reminder in MAX
-      if (canSendMax && settings.maxReminderMinutes > 0) {
+      // 1. Unaccepted order reminder (MAX & Telegram)
+      if ((canSendMax || canSendTg) && settings.maxReminderMinutes > 0) {
         const thresholdMs = settings.maxReminderMinutes * 60 * 1000;
         const maxWindowMs = 180 * 60 * 1000; // Ignore historical orders older than 3h
 
@@ -3527,11 +3554,17 @@ function startMaxOrderReminderScheduler(): void {
       saveStore(db);
 
       for (const item of unacceptedDue) {
-        if (!maxCfg) continue;
         const text = buildMaxOrderReminderText(item.order, item.elapsedMin);
-        await Promise.all(
-          maxCfg.adminRecipientIds.map((recipientId) => sendMaxMessage(recipientId, text)),
-        );
+        const sends: Promise<unknown>[] = [];
+        if (canSendMax && maxCfg) {
+          sends.push(
+            ...maxCfg.adminRecipientIds.map((recipientId) => sendMaxMessage(recipientId, text)),
+          );
+        }
+        if (canSendTg && tg) {
+          sends.push(...tg.chatIds.map((chatId) => sendTelegramMessage(chatId, text)));
+        }
+        await Promise.allSettled(sends);
       }
 
       for (const item of deliveryDue) {
@@ -3675,29 +3708,62 @@ async function startServer() {
 
   app.get('/api/admin/max-notifications', requireAdmin, (_req, res) => {
     const db = loadStore();
+    const tokenInfo = getMaxBotTokenInfo();
     res.json({
       maxChatIds: typeof db.maxAdminChatIds === 'string' ? db.maxAdminChatIds : '',
+      tokenInfo: {
+        hasToken: tokenInfo.hasToken,
+        maskedToken: tokenInfo.maskedToken,
+        source: tokenInfo.source,
+      },
     });
   });
 
   app.put('/api/admin/max-notifications', requireAdmin, (req, res) => {
     const db = loadStore();
-    const body = (req.body || {}) as { maxChatIds?: unknown };
-    const sanitized = parseChatIdList(typeof body.maxChatIds === 'string' ? body.maxChatIds : '')
-      .slice(0, 20)
-      .join(', ');
-    db.maxAdminChatIds = sanitized;
-    saveStore(db);
-    res.json({ maxChatIds: sanitized });
+    const body = (req.body || {}) as {
+      maxChatIds?: unknown;
+      maxBotToken?: unknown;
+      clearToken?: unknown;
+    };
+
+    if (typeof body.maxChatIds === 'string') {
+      const sanitized = parseChatIdList(body.maxChatIds)
+        .slice(0, 20)
+        .join(', ');
+      db.maxAdminChatIds = sanitized;
+      saveStore(db);
+    }
+
+    if (body.clearToken === true) {
+      const auth = loadAuthConfig();
+      delete auth.maxBotToken;
+      saveAuthConfig(auth);
+    } else if (typeof body.maxBotToken === 'string' && body.maxBotToken.trim()) {
+      const cleanToken = body.maxBotToken.trim().slice(0, 512);
+      const auth = loadAuthConfig();
+      auth.maxBotToken = cleanToken;
+      saveAuthConfig(auth);
+    }
+
+    const tokenInfo = getMaxBotTokenInfo();
+    res.json({
+      maxChatIds: typeof db.maxAdminChatIds === 'string' ? db.maxAdminChatIds : '',
+      tokenInfo: {
+        hasToken: tokenInfo.hasToken,
+        maskedToken: tokenInfo.maskedToken,
+        source: tokenInfo.source,
+      },
+    });
   });
 
   app.get('/api/admin/max-chats', requireAdmin, async (_req, res) => {
-    const token = process.env.MAX_BOT_TOKEN?.trim() || '';
+    const token = getMaxBotTokenInfo().token;
     if (!token) {
       res.json({
         configured: false,
         recipients: [],
-        error: 'На сервере не задан MAX_BOT_TOKEN',
+        error: 'Сначала вставьте токен бота MAX и нажмите «Сохранить» (или «Сохранить уведомления»)',
       });
       return;
     }
@@ -3705,6 +3771,7 @@ async function startServer() {
     const recipientsMap = new Map<string, { id: string; label: string; kind: 'chat' | 'user' }>();
     const hosts = ['https://platform-api2.max.ru', 'https://platform-api.max.ru'];
     let fetched = false;
+    let authRejected = false;
 
     for (const host of hosts) {
       try {
@@ -3712,15 +3779,32 @@ async function startServer() {
           headers: { Authorization: token },
           signal: AbortSignal.timeout(8000),
         });
+        if (resp.status === 401 || resp.status === 403) {
+          authRejected = true;
+          continue;
+        }
         if (!resp.ok) continue;
         fetched = true;
         const json = (await resp.json()) as {
           updates?: Array<{
+            update_type?: string;
             chat_id?: number | string;
             chat?: { chat_id?: number | string; title?: string; type?: string };
-            user?: { user_id?: number | string; name?: string; username?: string };
+            user?: {
+              user_id?: number | string;
+              first_name?: string;
+              last_name?: string;
+              name?: string;
+              username?: string;
+            };
             message?: {
-              sender?: { user_id?: number | string; name?: string; username?: string };
+              sender?: {
+                user_id?: number | string;
+                first_name?: string;
+                last_name?: string;
+                name?: string;
+                username?: string;
+              };
               recipient?: { chat_id?: number | string; chat_type?: string };
             };
           }>;
@@ -3732,11 +3816,20 @@ async function startServer() {
           const chatType = upd.chat?.type || upd.message?.recipient?.chat_type;
           const userObj = upd.user || upd.message?.sender;
           const userId = userObj?.user_id;
-          const userLabel = [userObj?.name, userObj?.username ? `@${userObj.username}` : '']
+          const fullName =
+            userObj?.name ||
+            [userObj?.first_name, userObj?.last_name].filter(Boolean).join(' ').trim();
+          const userLabel = [fullName, userObj?.username ? `@${userObj.username}` : '']
             .filter(Boolean)
             .join(' ');
 
-          if (chatId !== undefined && chatId !== null && chatType !== 'dialog') {
+          const isGroupOrChannel =
+            chatType === 'chat' ||
+            chatType === 'channel' ||
+            upd.update_type === 'bot_added' ||
+            Boolean(chatTitle);
+
+          if (chatId !== undefined && chatId !== null && (isGroupOrChannel || userId === undefined)) {
             const idStr = `chat:${String(chatId)}`;
             if (!recipientsMap.has(idStr)) {
               recipientsMap.set(idStr, {
@@ -3766,8 +3859,52 @@ async function startServer() {
     res.json({
       configured: true,
       recipients: Array.from(recipientsMap.values()),
-      ...(!fetched ? { error: 'Не удалось связаться с API MAX' } : {}),
+      ...(!fetched
+        ? {
+            error: authRejected
+              ? 'Токен бота MAX отклонён — проверьте правильность токена'
+              : 'Не удалось связаться с API MAX',
+          }
+        : {}),
     });
+  });
+
+  app.post('/api/admin/max-test', requireAdmin, async (req, res) => {
+    const db = loadStore();
+    const token = getMaxBotTokenInfo().token;
+    if (!token) {
+      res.status(400).json({ ok: false, error: 'Сначала вставьте токен бота MAX и сохраните настройки' });
+      return;
+    }
+
+    const body = (req.body || {}) as { maxChatIds?: unknown };
+    const draftIds = parseChatIdList(typeof body.maxChatIds === 'string' ? body.maxChatIds : '');
+    const envIds = parseChatIdList(process.env.MAX_CHAT_ID);
+    const savedIds = parseChatIdList(db.maxAdminChatIds);
+    const targets = Array.from(new Set([...draftIds, ...envIds, ...savedIds]));
+
+    if (targets.length === 0) {
+      res.status(400).json({
+        ok: false,
+        error: 'Укажите хотя бы один ID получателя (нажмите «Найти ID из сообщений боту»)',
+      });
+      return;
+    }
+
+    const text = '✅ <b>Тестовое уведомление от магазина «ПИКНИК»</b>\nСвязь с ботом MAX настроена — заказы, отмены и напоминания будут приходить сюда.';
+    const results = await Promise.all(targets.map((id) => sendMaxMessage(id, text)));
+    const sentTo = results.filter(Boolean).length;
+
+    if (sentTo === 0) {
+      res.status(502).json({
+        ok: false,
+        sentTo: 0,
+        error: 'Не удалось отправить сообщение в MAX. Проверьте токен, ID получателя и что вы уже написали боту.',
+      });
+      return;
+    }
+
+    res.json({ ok: true, sentTo });
   });
 
   async function sendTelegramContestDrawReport(draw: ContestDrawHistoryRecord): Promise<number> {

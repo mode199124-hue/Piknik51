@@ -404,8 +404,20 @@ export function AdminPanelModal({
     [applyVkPayload],
   );
 
-  // MAX notification-only recipient IDs (stored separately from public store settings)
+  // MAX notification-only token & recipient IDs (stored separately from public store settings)
   const [maxChatIdsDraft, setMaxChatIdsDraft] = useState<string>('');
+  const [maxTokenInfo, setMaxTokenInfo] = useState<{
+    hasToken: boolean;
+    maskedToken: string;
+    source: 'env' | 'saved' | 'none';
+  }>({
+    hasToken: false,
+    maskedToken: '',
+    source: 'none',
+  });
+  const [maxTokenInput, setMaxTokenInput] = useState<string>('');
+  const [showMaxTokenInput, setShowMaxTokenInput] = useState(false);
+  const [maxTokenSaving, setMaxTokenSaving] = useState(false);
   const [maxChatsLoading, setMaxChatsLoading] = useState(false);
   const [maxDiscoveredChats, setMaxDiscoveredChats] = useState<
     Array<{ id: string; label: string; kind: 'chat' | 'user' }>
@@ -420,17 +432,96 @@ export function AdminPanelModal({
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       });
       if (!res.ok) return;
-      const data = (await res.json()) as { maxChatIds?: string };
+      const data = (await res.json()) as {
+        maxChatIds?: string;
+        tokenInfo?: { hasToken: boolean; maskedToken: string; source: 'env' | 'saved' | 'none' };
+      };
       setMaxChatIdsDraft(typeof data.maxChatIds === 'string' ? data.maxChatIds : '');
+      if (data.tokenInfo) {
+        setMaxTokenInfo(data.tokenInfo);
+      }
     } catch {
       // Keep current MAX recipients draft
     }
   }, []);
 
+  const saveMaxNotificationsConfig = async (opts?: {
+    clearToken?: boolean;
+    successMsg?: string;
+  }): Promise<boolean> => {
+    const trimmedToken = maxTokenInput.trim();
+    const res = await fetch('/api/admin/max-notifications', {
+      method: 'PUT',
+      credentials: 'include',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        maxChatIds: maxChatIdsDraft,
+        ...(trimmedToken && !opts?.clearToken ? { maxBotToken: trimmedToken } : {}),
+        ...(opts?.clearToken ? { clearToken: true } : {}),
+      }),
+    });
+    if (res.status === 401) {
+      handleUnauthorized();
+      return false;
+    }
+    if (!res.ok) {
+      throw new Error('Не удалось сохранить настройки MAX');
+    }
+    const data = (await res.json()) as {
+      maxChatIds?: string;
+      tokenInfo?: { hasToken: boolean; maskedToken: string; source: 'env' | 'saved' | 'none' };
+    };
+    if (typeof data.maxChatIds === 'string') {
+      setMaxChatIdsDraft(data.maxChatIds);
+    }
+    if (data.tokenInfo) {
+      setMaxTokenInfo(data.tokenInfo);
+    }
+    if (trimmedToken || opts?.clearToken) {
+      setMaxTokenInput('');
+    }
+    if (opts?.successMsg) {
+      notify(opts.successMsg);
+    }
+    return true;
+  };
+
+  const handleSaveMaxTokenOnly = async () => {
+    if (!maxTokenInput.trim()) return;
+    setMaxTokenSaving(true);
+    setMaxChatsHint('');
+    try {
+      await saveMaxNotificationsConfig({ successMsg: 'Токен бота MAX сохранён' });
+    } catch (err) {
+      setMaxChatsHint(err instanceof Error ? err.message : 'Не удалось сохранить токен MAX');
+    } finally {
+      setMaxTokenSaving(false);
+    }
+  };
+
+  const handleClearMaxToken = async () => {
+    setMaxTokenSaving(true);
+    setMaxChatsHint('');
+    try {
+      await saveMaxNotificationsConfig({
+        clearToken: true,
+        successMsg: 'Сохранённый токен MAX удалён',
+      });
+    } catch (err) {
+      setMaxChatsHint(err instanceof Error ? err.message : 'Не удалось удалить токен MAX');
+    } finally {
+      setMaxTokenSaving(false);
+    }
+  };
+
   const handleFindMaxChats = async () => {
     setMaxChatsLoading(true);
     setMaxChatsHint('');
     try {
+      if (maxTokenInput.trim()) {
+        const savedOk = await saveMaxNotificationsConfig();
+        if (!savedOk) return;
+      }
       const res = await fetch('/api/admin/max-chats', {
         credentials: 'include',
         headers: getAuthHeaders(),
@@ -447,7 +538,7 @@ export function AdminPanelModal({
       if (!data.configured) {
         setMaxDiscoveredChats([]);
         setMaxChatsHint(
-          data.error || 'Сначала добавьте MAX_BOT_TOKEN в переменные сервера (из business.max.ru).',
+          data.error || 'Сначала вставьте токен бота MAX выше (из business.max.ru).',
         );
         return;
       }
@@ -463,6 +554,38 @@ export function AdminPanelModal({
       setMaxChatsHint('Не удалось получить список чатов из MAX');
     } finally {
       setMaxChatsLoading(false);
+    }
+  };
+
+  const [maxTesting, setMaxTesting] = useState(false);
+  const handleTestMaxNotification = async () => {
+    setMaxTesting(true);
+    setMaxChatsHint('');
+    try {
+      if (maxTokenInput.trim()) {
+        const savedOk = await saveMaxNotificationsConfig();
+        if (!savedOk) return;
+      }
+      const res = await fetch('/api/admin/max-test', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ maxChatIds: maxChatIdsDraft }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = (await res.json()) as { ok?: boolean; sentTo?: number; error?: string };
+      if (!res.ok || !data.ok) {
+        setMaxChatsHint(data.error || 'Не удалось отправить тестовое сообщение в MAX');
+        return;
+      }
+      notify(`Тестовое сообщение отправлено в MAX (${data.sentTo || 1})`);
+    } catch {
+      setMaxChatsHint('Ошибка отправки тестового сообщения в MAX');
+    } finally {
+      setMaxTesting(false);
     }
   };
 
@@ -3525,22 +3648,8 @@ export function AdminPanelModal({
                         onSubmit={async (e) => {
                           e.preventDefault();
                           try {
-                            const maxRes = await fetch('/api/admin/max-notifications', {
-                              method: 'PUT',
-                              credentials: 'include',
-                              headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-                              body: JSON.stringify({ maxChatIds: maxChatIdsDraft }),
-                            });
-                            if (maxRes.status === 401) {
-                              handleUnauthorized();
-                              return;
-                            }
-                            if (maxRes.ok) {
-                              const maxData = (await maxRes.json()) as { maxChatIds?: string };
-                              if (typeof maxData.maxChatIds === 'string') {
-                                setMaxChatIdsDraft(maxData.maxChatIds);
-                              }
-                            }
+                            const savedOk = await saveMaxNotificationsConfig();
+                            if (!savedOk) return;
                           } catch {
                             // Settings save still reports any fatal error
                           }
@@ -3653,27 +3762,52 @@ export function AdminPanelModal({
                             )}
                           </div>
 
-                          <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 cursor-pointer">
-                            <div>
-                              <div className="text-sm font-medium text-white">
-                                Напоминать о доставке за 15 минут до времени заказа
+                          <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-3">
+                            <label className="flex items-center justify-between gap-3 cursor-pointer">
+                              <div>
+                                <div className="text-sm font-medium text-white">
+                                  Напоминать о доставке за 15 минут до времени заказа
+                                </div>
+                                <div className="text-xs text-white/60">
+                                  Приходит в Telegram и MAX за 15 мин. до начала выбранного интервала (МСК)
+                                </div>
                               </div>
-                              <div className="text-xs text-white/60">
-                                Приходит в MAX и Telegram за 15 мин. до начала выбранного интервала (МСК)
-                              </div>
+                              <input
+                                type="checkbox"
+                                checked={settingsDraft.deliveryReminderEnabled}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    deliveryReminderEnabled: e.target.checked,
+                                  })
+                                }
+                                className="w-4 h-4 accent-[#FACC15] cursor-pointer shrink-0"
+                              />
+                            </label>
+
+                            <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-white/10">
+                              <label className="text-xs text-white/75">
+                                Напоминать, если новый заказ не принят через:
+                              </label>
+                              <select
+                                value={settingsDraft.maxReminderMinutes}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    maxReminderMinutes: Number(e.target.value) || 0,
+                                  })
+                                }
+                                className="h-9 px-3 rounded-lg border border-white/15 bg-[#171918] text-xs text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                              >
+                                <option value={0}>Не напоминать</option>
+                                <option value={5}>5 минут</option>
+                                <option value={10}>10 минут</option>
+                                <option value={15}>15 минут</option>
+                                <option value={20}>20 минут</option>
+                                <option value={30}>30 минут</option>
+                              </select>
                             </div>
-                            <input
-                              type="checkbox"
-                              checked={settingsDraft.deliveryReminderEnabled}
-                              onChange={(e) =>
-                                setSettingsDraft({
-                                  ...settingsDraft,
-                                  deliveryReminderEnabled: e.target.checked,
-                                })
-                              }
-                              className="w-4 h-4 accent-[#FACC15] cursor-pointer shrink-0"
-                            />
-                          </label>
+                          </div>
                         </div>
 
                         <div className="p-3.5 rounded-xl bg-[#FACC15]/10 border border-[#FACC15]/30 text-xs text-white/85 space-y-1.5">
@@ -3688,61 +3822,34 @@ export function AdminPanelModal({
                         <div className="pt-2 border-t border-white/10 space-y-2.5">
                           <div>
                             <h4 className="font-display text-base font-bold text-white">
-                              MAX (только уведомления, без отчётов и управления)
+                              MAX (опционально, только уведомления)
                             </h4>
                             <p className="text-xs text-white/60 mt-0.5">
-                              Без отчётов и без кнопок управления — только новый заказ, отмена, напоминание о непринятом заказе и за 15 мин. до доставки.
+                              Без отчётов и без кнопок управления — только новый заказ, отмена и напоминания. Требуется токен бота с business.max.ru.
                             </p>
                           </div>
 
-                          <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-3">
-                            <label className="flex items-center justify-between gap-3 cursor-pointer">
-                              <div>
-                                <div className="text-sm font-medium text-white">
-                                  Уведомлять в MAX о заказах, отменах и напоминать о непринятых
-                                </div>
-                                <div className="text-xs text-white/60">
-                                  Пришёл заказ, отменён заказ или заказ долго висит в статусе «Новый»
-                                </div>
+                          <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 cursor-pointer">
+                            <div>
+                              <div className="text-sm font-medium text-white">
+                                Уведомлять в MAX о заказах, отменах и напоминаниях
                               </div>
-                              <input
-                                type="checkbox"
-                                checked={settingsDraft.maxNotifyNewOrders}
-                                onChange={(e) =>
-                                  setSettingsDraft({
-                                    ...settingsDraft,
-                                    maxNotifyNewOrders: e.target.checked,
-                                  })
-                                }
-                                className="w-4 h-4 accent-[#FACC15] cursor-pointer shrink-0"
-                              />
-                            </label>
-
-                            {settingsDraft.maxNotifyNewOrders && (
-                              <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-white/10">
-                                <label className="text-xs text-white/75">
-                                  Напоминать, если заказ не принят через:
-                                </label>
-                                <select
-                                  value={settingsDraft.maxReminderMinutes}
-                                  onChange={(e) =>
-                                    setSettingsDraft({
-                                      ...settingsDraft,
-                                      maxReminderMinutes: Number(e.target.value) || 0,
-                                    })
-                                  }
-                                  className="h-9 px-3 rounded-lg border border-white/15 bg-[#171918] text-xs text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
-                                >
-                                  <option value={0}>Не напоминать</option>
-                                  <option value={5}>5 минут</option>
-                                  <option value={10}>10 минут</option>
-                                  <option value={15}>15 минут</option>
-                                  <option value={20}>20 минут</option>
-                                  <option value={30}>30 минут</option>
-                                </select>
+                              <div className="text-xs text-white/60">
+                                Пришёл заказ, отменён заказ, напоминание о непринятом заказе и за 15 мин. до доставки
                               </div>
-                            )}
-                          </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={settingsDraft.maxNotifyNewOrders}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  maxNotifyNewOrders: e.target.checked,
+                                })
+                              }
+                              className="w-4 h-4 accent-[#FACC15] cursor-pointer shrink-0"
+                            />
+                          </label>
 
                           <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 cursor-pointer">
                             <div>
@@ -3769,16 +3876,92 @@ export function AdminPanelModal({
                           <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-2.5">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <label className="block text-sm font-medium text-white">
+                                Токен бота MAX (хранится только на сервере)
+                              </label>
+                              <span className="text-[11px] text-white/60">
+                                {maxTokenInfo.hasToken
+                                  ? `Подключён (${maxTokenInfo.maskedToken}${
+                                      maxTokenInfo.source === 'env' ? ', из .env' : ', сохранён на сайте'
+                                    })`
+                                  : 'Токен пока не задан'}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <div className="relative flex-1">
+                                <input
+                                  type={showMaxTokenInput ? 'text' : 'password'}
+                                  value={maxTokenInput}
+                                  onChange={(e) => setMaxTokenInput(e.target.value)}
+                                  placeholder={
+                                    maxTokenInfo.hasToken
+                                      ? 'Оставьте пустым, чтобы сохранить текущий токен'
+                                      : 'Вставьте токен бота MAX из business.max.ru'
+                                  }
+                                  autoComplete="off"
+                                  className="w-full h-10 pl-3 pr-10 rounded-lg border border-white/15 bg-[#171918] text-xs text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowMaxTokenInput((v) => !v)}
+                                  aria-label={showMaxTokenInput ? 'Скрыть токен' : 'Показать токен'}
+                                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-white/55 hover:text-white cursor-pointer"
+                                >
+                                  {showMaxTokenInput ? (
+                                    <EyeOff className="w-4 h-4" />
+                                  ) : (
+                                    <Eye className="w-4 h-4" />
+                                  )}
+                                </button>
+                              </div>
+
+                              {maxTokenInput.trim() && (
+                                <button
+                                  type="button"
+                                  disabled={maxTokenSaving || saving}
+                                  onClick={() => void handleSaveMaxTokenOnly()}
+                                  className="px-3.5 h-10 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-xs font-medium text-[#FACC15] hover:bg-[#FACC15]/20 disabled:opacity-50 cursor-pointer shrink-0"
+                                >
+                                  {maxTokenSaving ? 'Сохранение...' : 'Сохранить токен'}
+                                </button>
+                              )}
+
+                              {maxTokenInfo.source === 'saved' && (
+                                <button
+                                  type="button"
+                                  disabled={maxTokenSaving || saving}
+                                  onClick={() => void handleClearMaxToken()}
+                                  className="px-3.5 h-10 rounded-lg border border-red-500/35 bg-red-500/10 text-xs font-medium text-red-300 hover:bg-red-500 hover:text-white disabled:opacity-50 cursor-pointer shrink-0"
+                                >
+                                  Удалить токен
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="block text-sm font-medium text-white">
                                 ID получателей в MAX (через запятую)
                               </label>
-                              <button
-                                type="button"
-                                disabled={maxChatsLoading}
-                                onClick={() => void handleFindMaxChats()}
-                                className="px-3 h-8 rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white/85 hover:border-[#FACC15]/60 hover:text-[#FACC15] disabled:opacity-50 cursor-pointer"
-                              >
-                                {maxChatsLoading ? 'Поиск...' : 'Найти ID из сообщений боту'}
-                              </button>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={maxChatsLoading}
+                                  onClick={() => void handleFindMaxChats()}
+                                  className="px-3 h-8 rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white/85 hover:border-[#FACC15]/60 hover:text-[#FACC15] disabled:opacity-50 cursor-pointer"
+                                >
+                                  {maxChatsLoading ? 'Поиск...' : 'Найти ID из сообщений боту'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={maxTesting}
+                                  onClick={() => void handleTestMaxNotification()}
+                                  className="px-3 h-8 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-xs font-medium text-[#FACC15] hover:bg-[#FACC15]/20 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {maxTesting ? 'Отправка...' : 'Проверить'}
+                                </button>
+                              </div>
                             </div>
                             <input
                               type="text"
@@ -3815,7 +3998,7 @@ export function AdminPanelModal({
                               </p>
                             )}
                             <p className="text-[11px] text-white/55 leading-relaxed">
-                              Токен бота (MAX_BOT_TOKEN) берётся на business.max.ru → Чат-боты → Настройки и задаётся в переменных сервера. Для получения ID напишите боту в MAX любое сообщение и нажмите «Найти ID из сообщений боту».
+                              Возьмите токен на business.max.ru → Чат-боты → Настройки и вставьте в поле выше. Затем напишите боту в MAX любое сообщение, нажмите «Найти ID из сообщений боту», выберите свой ID и нажмите «Проверить» и «Сохранить уведомления».
                             </p>
                           </div>
                         </div>
