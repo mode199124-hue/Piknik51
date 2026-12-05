@@ -823,6 +823,9 @@ function loadStore(): StoreDatabase {
           ...(typeof parsed.lastDailyReportDate === 'string'
             ? { lastDailyReportDate: parsed.lastDailyReportDate }
             : {}),
+          ...(typeof parsed.maxAdminChatIds === 'string'
+            ? { maxAdminChatIds: parsed.maxAdminChatIds }
+            : {}),
         };
       }
     } catch {

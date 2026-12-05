@@ -562,7 +562,7 @@ export function AdminPanelModal({
     setMaxTesting(true);
     setMaxChatsHint('');
     try {
-      if (maxTokenInput.trim()) {
+      if (maxTokenInput.trim() || maxChatIdsDraft.trim()) {
         const savedOk = await saveMaxNotificationsConfig();
         if (!savedOk) return;
       }
