@@ -743,7 +743,8 @@ export function AdminPanelModal({
       }
       const data = (await res.json()) as {
         configured?: boolean;
-        recipients?: Array<{ id: string; label: string; kind: 'chat' | 'user' }>;
+        recipients?: Array<{ id: string; label: string; kind: 'chat' | 'user'; canWrite?: boolean }>;
+        hint?: string;
         error?: string;
       };
       if (!data.configured) {
@@ -758,8 +759,11 @@ export function AdminPanelModal({
       if (list.length === 0) {
         setVkNotifyChatsHint(
           data.error ||
-            'Диалоги не найдены. Напишите любое сообщение в вашу группу ВК, затем нажмите кнопку ещё раз.',
+            data.hint ||
+            'Диалоги не найдены. Напишите любое сообщение в вашу группу ВК (или в беседу с @упоминанием группы), затем нажмите кнопку ещё раз.',
         );
+      } else if (data.hint) {
+        setVkNotifyChatsHint(data.hint);
       }
     } catch {
       setVkNotifyChatsHint('Не удалось получить список диалогов из ВКонтакте');
@@ -786,7 +790,13 @@ export function AdminPanelModal({
         handleUnauthorized();
         return;
       }
-      const data = (await res.json()) as { ok?: boolean; sentTo?: number; error?: string };
+      const data = (await res.json()) as {
+        ok?: boolean;
+        sentTo?: number;
+        total?: number;
+        failed?: Array<{ peerId: string; error: string }>;
+        error?: string;
+      };
       if (!res.ok || !data.ok) {
         setVkNotifyChatsHint(data.error || 'Не удалось отправить тестовое сообщение в ВКонтакте');
         return;
@@ -4508,7 +4518,7 @@ export function AdminPanelModal({
                               </p>
                             )}
                             <p className="text-[11px] text-white/55 leading-relaxed">
-                              В группе ВК откройте Управление → Сообщения (включите) и Работа с API → Ключи доступа → Создать ключ (галочка «Доступ к сообщениям сообщества»). Вставьте ключ выше, напишите своей группе в ВК любое сообщение, нажмите «Найти ID из сообщений группе», выберите себя и нажмите «Проверить».
+                              Для личных сообщений: включите в группе Управление → Сообщения и создайте ключ с галочкой «Доступ к сообщениям сообщества». Для рабочей беседы: нажмите в группе «+ Добавить в чат», в настройках этой беседы назначьте группу <span className="text-white/80">администратором беседы</span> и напишите туда с @упоминанием группы, затем нажмите «Найти ID из сообщений группе» (не берите номер <span className="font-mono">c...</span> из ссылки браузера — у бота свой ID вида <span className="font-mono">2000000001</span>).
                             </p>
                           </div>
                         </div>

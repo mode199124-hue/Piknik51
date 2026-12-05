@@ -1706,13 +1706,67 @@ function htmlToVkPlainText(htmlText: string): string {
     .replace(/&quot;/g, '"');
 }
 
-async function sendVkCommunityMessage(peerId: string, htmlText: string): Promise<boolean> {
+type VkSendResult = {
+  ok: boolean;
+  peerId: string;
+  errorCode?: number;
+  errorMsg?: string;
+  friendlyError?: string;
+};
+
+function formatVkSendError(peerId: string, code?: number, rawMsg?: string): string {
+  if (peerId.startsWith('-')) {
+    return `ID ${peerId} начинается с минуса — это ID сообщества/страницы, туда бот писать не может. Для личных сообщений нужен ваш ID (число без минуса), а для беседы — ID вида 2000000001 из кнопки «Найти ID из сообщений группе».`;
+  }
+  if (code === 5) {
+    return 'Ключ сообщества ВК недействителен — создайте новый ключ с правом «Доступ к сообщениям сообщества».';
+  }
+  if (code === 7 || code === 917 || code === 945) {
+    const isChat = Number(peerId) >= 2000000000;
+    return isChat
+      ? `Нет доступа к беседе ${peerId} (код ${code}). Откройте настройки беседы в ВК → назначьте группу «Администратором беседы» и напишите в чат сообщение с @упоминанием группы. Проверьте также, что ID ${peerId} взят из «Найти ID из сообщений группе», а не из ссылки браузера c...`
+      : `Нет прав на отправку сообщения пользователю ${peerId} (код ${code}). Проверьте права ключа («Доступ к сообщениям сообщества»).`;
+  }
+  if (code === 900 || code === 901 || code === 902) {
+    return `Пользователь ${peerId} запретил сообщения от сообщества или ещё не писал группе в ЛС (код ${code}).`;
+  }
+  if (code === 15 || code === 27) {
+    return `В группе ВК выключены сообщения или у ключа нет галочки «Доступ к сообщениям сообщества» (код ${code}).`;
+  }
+  if (code === 100 || code === 113) {
+    return `Неверный ID получателя ${peerId} (код ${code}). Нажмите «Найти ID из сообщений группе» и выберите нужный чат.`;
+  }
+  return `Ошибка ВК для ${peerId}${code ? ` (код ${code})` : ''}: ${rawMsg || 'неизвестная ошибка'}`;
+}
+
+async function sendVkCommunityMessageDetailed(
+  peerId: string,
+  htmlText: string,
+): Promise<VkSendResult> {
   const token = getVkCommunityTokenInfo().token;
   const cleanPeer = (peerId || '').trim();
-  if (!token || !cleanPeer || !/^-?\d+$/.test(cleanPeer)) return false;
+  if (!token) {
+    return { ok: false, peerId: cleanPeer, friendlyError: 'Ключ сообщества ВК не настроен' };
+  }
+  if (!cleanPeer || !/^-?\d+$/.test(cleanPeer)) {
+    return {
+      ok: false,
+      peerId: cleanPeer,
+      friendlyError: `Некорректный ID «${cleanPeer}» — должно быть число (например 123456789 или 2000000001).`,
+    };
+  }
+  if (cleanPeer.startsWith('-')) {
+    return {
+      ok: false,
+      peerId: cleanPeer,
+      friendlyError: formatVkSendError(cleanPeer),
+    };
+  }
 
   const message = htmlToVkPlainText(htmlText).trim();
-  if (!message) return false;
+  if (!message) {
+    return { ok: false, peerId: cleanPeer, friendlyError: 'Пустое сообщение' };
+  }
 
   try {
     const params = new URLSearchParams();
@@ -1728,20 +1782,48 @@ async function sendVkCommunityMessage(peerId: string, htmlText: string): Promise
       body: params.toString(),
       signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) return false;
+    if (!res.ok) {
+      return {
+        ok: false,
+        peerId: cleanPeer,
+        friendlyError: `VK API вернул HTTP ${res.status} для ${cleanPeer}`,
+      };
+    }
     const json = (await res.json().catch(() => ({}))) as {
       response?: unknown;
       error?: { error_code?: number; error_msg?: string };
     };
     if (json.error) {
       console.warn(`VK messages.send error (${cleanPeer}): ${json.error.error_code} ${json.error.error_msg}`);
-      return false;
+      return {
+        ok: false,
+        peerId: cleanPeer,
+        errorCode: json.error.error_code,
+        errorMsg: json.error.error_msg,
+        friendlyError: formatVkSendError(cleanPeer, json.error.error_code, json.error.error_msg),
+      };
     }
-    return json.response !== undefined;
+    if (json.response === undefined) {
+      return {
+        ok: false,
+        peerId: cleanPeer,
+        friendlyError: `Пустой ответ VK API для ${cleanPeer}`,
+      };
+    }
+    return { ok: true, peerId: cleanPeer };
   } catch (err) {
     console.error(`VK messages.send request failed (${cleanPeer}):`, err);
-    return false;
+    return {
+      ok: false,
+      peerId: cleanPeer,
+      friendlyError: `Не удалось связаться с VK API при отправке на ${cleanPeer}`,
+    };
   }
+}
+
+async function sendVkCommunityMessage(peerId: string, htmlText: string): Promise<boolean> {
+  const result = await sendVkCommunityMessageDetailed(peerId, htmlText);
+  return result.ok;
 }
 
 async function sendVkOrderNotification(orderId: string): Promise<void> {
@@ -4195,7 +4277,8 @@ async function startServer() {
           items?: Array<{
             conversation?: {
               peer?: { id?: number; type?: string };
-              chat_settings?: { title?: string };
+              can_write?: { allowed?: boolean; reason?: number };
+              chat_settings?: { title?: string; state?: string };
             };
           }>;
           profiles?: Array<{
@@ -4228,27 +4311,35 @@ async function startServer() {
         if (label) profilesMap.set(p.id, label);
       }
 
-      const recipients: Array<{ id: string; label: string; kind: 'user' | 'chat' }> = [];
+      const recipients: Array<{
+        id: string;
+        label: string;
+        kind: 'user' | 'chat';
+        canWrite?: boolean;
+      }> = [];
       const seen = new Set<string>();
       for (const item of json.response?.items || []) {
         const peer = item.conversation?.peer;
         if (!peer || typeof peer.id !== 'number') continue;
         const idStr = String(peer.id);
         if (seen.has(idStr)) continue;
-        seen.add(idStr);
         const kind: 'user' | 'chat' = peer.type === 'chat' || peer.id >= 2000000000 ? 'chat' : 'user';
+        const chatState = item.conversation?.chat_settings?.state;
+        if (kind === 'chat' && (chatState === 'left' || chatState === 'kicked')) {
+          continue;
+        }
+        seen.add(idStr);
         const title = item.conversation?.chat_settings?.title;
+        const canWrite = item.conversation?.can_write?.allowed !== false;
         const label =
           kind === 'chat'
-            ? title
-              ? `${title} (беседа)`
-              : `Беседа ${idStr}`
+            ? `${title || `Беседа ${idStr}`} (беседа${canWrite ? '' : ', нет прав писать'})`
             : profilesMap.get(peer.id) || `Пользователь ${idStr}`;
-        recipients.push({ id: idStr, label, kind });
+        recipients.push({ id: idStr, label, kind, canWrite });
       }
 
       // VK's messages.getConversations often omits group chats (20000000xx) for communities,
-      // so also probe the sequential community chat peer IDs 2000000001..2000000015 cleanly.
+      // so also probe the sequential community chat peer IDs 2000000001..2000000025 cleanly.
       const probeChatPeer = async (peerId: number): Promise<void> => {
         const idStr = String(peerId);
         if (seen.has(idStr)) return;
@@ -4268,20 +4359,25 @@ async function startServer() {
             response?: {
               items?: Array<{
                 peer?: { id?: number; type?: string };
-                chat_settings?: { title?: string };
+                can_write?: { allowed?: boolean; reason?: number };
+                chat_settings?: { title?: string; state?: string };
               }>;
             };
           };
           const conv = d.response?.items?.[0];
           if (conv?.peer?.id) {
+            const chatState = conv.chat_settings?.state;
+            if (chatState === 'left' || chatState === 'kicked') return;
             const cid = String(conv.peer.id);
             if (!seen.has(cid)) {
               seen.add(cid);
               const title = conv.chat_settings?.title;
+              const canWrite = conv.can_write?.allowed !== false;
               recipients.push({
                 id: cid,
-                label: title ? `${title} (беседа)` : `Беседа ${cid}`,
+                label: `${title || `Беседа ${cid}`} (беседа${canWrite ? '' : ', нужен админ в беседе'})`,
                 kind: 'chat',
+                canWrite,
               });
             }
           }
@@ -4294,17 +4390,27 @@ async function startServer() {
         [2000000001, 2000000002, 2000000003, 2000000004, 2000000005],
         [2000000006, 2000000007, 2000000008, 2000000009, 2000000010],
         [2000000011, 2000000012, 2000000013, 2000000014, 2000000015],
+        [2000000016, 2000000017, 2000000018, 2000000019, 2000000020],
+        [2000000021, 2000000022, 2000000023, 2000000024, 2000000025],
       ];
       for (const batch of batchSizes) {
         const beforeCount = recipients.length;
         await Promise.all(batch.map((pid) => probeChatPeer(pid)));
-        if (recipients.length === beforeCount && batch[0] > 2000000005) {
+        if (recipients.length === beforeCount && batch[0] > 2000000010) {
           break;
         }
-        await new Promise((r) => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, 120));
       }
 
-      res.json({ configured: true, recipients });
+      const hasChat = recipients.some((r) => r.kind === 'chat');
+      const hasReadOnlyChat = recipients.some((r) => r.kind === 'chat' && r.canWrite === false);
+      const hint = hasReadOnlyChat
+        ? 'У найденной беседы нет прав на отправку: назначьте вашу группу ВК «Администратором беседы» в настройках чата.'
+        : !hasChat
+          ? 'Если рабочая беседа не появилась в списке: откройте её в ВК, назначьте группу «Администратором беседы» и напишите в чат сообщение с @упоминанием группы (например, @piknik_knd привет), затем нажмите кнопку поиска ещё раз.'
+          : undefined;
+
+      res.json({ configured: true, recipients, ...(hint ? { hint } : {}) });
     } catch {
       res.json({ configured: true, recipients: [], error: 'Не удалось связаться с API ВКонтакте' });
     }
@@ -4319,12 +4425,19 @@ async function startServer() {
     }
 
     const body = (req.body || {}) as { vkChatIds?: unknown };
-    const draftIds = parseVkPeerIdList(typeof body.vkChatIds === 'string' ? body.vkChatIds : '');
+    const rawDraft = typeof body.vkChatIds === 'string' ? body.vkChatIds.trim() : '';
+    const invalidDraftEntries = rawDraft
+      ? rawDraft
+          .split(/[\s,;]+/)
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0 && !/^-?\d+$/.test(s))
+      : [];
+    const draftIds = parseVkPeerIdList(rawDraft);
     const envIds = parseVkPeerIdList(process.env.VK_ADMIN_CHAT_ID);
-    const savedIds = parseVkPeerIdList(db.vkAdminChatIds);
+    const savedIds = rawDraft ? [] : parseVkPeerIdList(db.vkAdminChatIds);
     const targets = Array.from(new Set([...draftIds, ...envIds, ...savedIds]));
 
-    if (targets.length === 0) {
+    if (targets.length === 0 && invalidDraftEntries.length === 0) {
       res.status(400).json({
         ok: false,
         error: 'Укажите хотя бы один ID получателя (нажмите «Найти ID из сообщений группе»)',
@@ -4334,20 +4447,56 @@ async function startServer() {
 
     const text =
       '✅ Тестовое уведомление от магазина «ПИКНИК»\nСвязь с сообществом ВКонтакте настроена — заказы, отмены и напоминания будут приходить сюда.';
-    const results = await Promise.all(targets.map((id) => sendVkCommunityMessage(id, text)));
-    const sentTo = results.filter(Boolean).length;
+    const results = await Promise.all(
+      targets.map((id) => sendVkCommunityMessageDetailed(id, text)),
+    );
+    const succeeded = results.filter((r) => r.ok).map((r) => r.peerId);
+    const failed = [
+      ...invalidDraftEntries.map((entry) => ({
+        peerId: entry,
+        errorCode: undefined as number | undefined,
+        error:
+          /c\d+/i.test(entry) || entry.includes('vk.')
+            ? `«${entry}» не подходит — у бота свой ID беседы (вида 2000000001). Нажмите «Найти ID из сообщений группе», чтобы подставить правильный ID.`
+            : `Неверный формат ID «${entry}» — укажите число (например 123456789 или 2000000001).`,
+      })),
+      ...results
+        .filter((r) => !r.ok)
+        .map((r) => ({
+          peerId: r.peerId,
+          errorCode: r.errorCode,
+          error: r.friendlyError || `Не удалось отправить на ${r.peerId}`,
+        })),
+    ];
 
-    if (sentTo === 0) {
-      res.status(502).json({
+    const totalTargets = targets.length + invalidDraftEntries.length;
+
+    if (succeeded.length === 0) {
+      res.status(failed.some((f) => f.errorCode) ? 502 : 400).json({
         ok: false,
         sentTo: 0,
+        total: totalTargets,
+        succeeded: [],
+        failed,
         error:
+          failed.map((f) => f.error).join(' ') ||
           'Не удалось отправить сообщение в ВК. Проверьте права ключа (сообщения сообщества) и что вы уже написали в свою группу.',
       });
       return;
     }
 
-    res.json({ ok: true, sentTo });
+    res.json({
+      ok: failed.length === 0,
+      sentTo: succeeded.length,
+      total: totalTargets,
+      succeeded,
+      failed,
+      ...(failed.length > 0
+        ? {
+            error: `Отправлено в ${succeeded.length} из ${totalTargets}. Не дошло: ${failed.map((f) => f.error).join(' ')}`,
+          }
+        : {}),
+    });
   });
 
   // --- Broadcasts (Telegram + MAX with optional image attachment) ---
