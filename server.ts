@@ -4247,6 +4247,63 @@ async function startServer() {
         recipients.push({ id: idStr, label, kind });
       }
 
+      // VK's messages.getConversations often omits group chats (20000000xx) for communities,
+      // so also probe the sequential community chat peer IDs 2000000001..2000000015 cleanly.
+      const probeChatPeer = async (peerId: number): Promise<void> => {
+        const idStr = String(peerId);
+        if (seen.has(idStr)) return;
+        try {
+          const p = new URLSearchParams();
+          p.set('peer_ids', idStr);
+          p.set('access_token', token);
+          p.set('v', '5.199');
+          const r = await fetch('https://api.vk.com/method/messages.getConversationsById', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: p.toString(),
+            signal: AbortSignal.timeout(4000),
+          });
+          if (!r.ok) return;
+          const d = (await r.json().catch(() => ({}))) as {
+            response?: {
+              items?: Array<{
+                peer?: { id?: number; type?: string };
+                chat_settings?: { title?: string };
+              }>;
+            };
+          };
+          const conv = d.response?.items?.[0];
+          if (conv?.peer?.id) {
+            const cid = String(conv.peer.id);
+            if (!seen.has(cid)) {
+              seen.add(cid);
+              const title = conv.chat_settings?.title;
+              recipients.push({
+                id: cid,
+                label: title ? `${title} (беседа)` : `Беседа ${cid}`,
+                kind: 'chat',
+              });
+            }
+          }
+        } catch {
+          // Ignore unreachable/non-existent chat peer
+        }
+      };
+
+      const batchSizes = [
+        [2000000001, 2000000002, 2000000003, 2000000004, 2000000005],
+        [2000000006, 2000000007, 2000000008, 2000000009, 2000000010],
+        [2000000011, 2000000012, 2000000013, 2000000014, 2000000015],
+      ];
+      for (const batch of batchSizes) {
+        const beforeCount = recipients.length;
+        await Promise.all(batch.map((pid) => probeChatPeer(pid)));
+        if (recipients.length === beforeCount && batch[0] > 2000000005) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
       res.json({ configured: true, recipients });
     } catch {
       res.json({ configured: true, recipients: [], error: 'Не удалось связаться с API ВКонтакте' });
