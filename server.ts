@@ -138,6 +138,7 @@ interface AuthConfig {
   passwordSalt?: string;
   passwordHash?: string;
   vkServiceToken?: string;
+  vkCommunityToken?: string;
   maxBotToken?: string;
 }
 
@@ -151,6 +152,8 @@ function loadAuthConfig(): AuthConfig {
           passwordSalt: parsed.passwordSalt,
           passwordHash: parsed.passwordHash,
           vkServiceToken: typeof parsed.vkServiceToken === 'string' ? parsed.vkServiceToken : undefined,
+          vkCommunityToken:
+            typeof parsed.vkCommunityToken === 'string' ? parsed.vkCommunityToken : undefined,
           maxBotToken: typeof parsed.maxBotToken === 'string' ? parsed.maxBotToken : undefined,
         };
       }
@@ -332,6 +335,7 @@ export interface StoreSettingsRecord {
   maxNotifyStatusChanges: boolean;
   maxReminderMinutes: number;
   deliveryReminderEnabled: boolean;
+  vkNotifyNewOrders: boolean;
 
   announcementEnabled: boolean;
   announcementText: string;
@@ -377,6 +381,7 @@ const DEFAULT_SETTINGS: StoreSettingsRecord = {
   maxNotifyStatusChanges: true,
   maxReminderMinutes: 10,
   deliveryReminderEnabled: true,
+  vkNotifyNewOrders: true,
 
   announcementEnabled: false,
   announcementText: '🔥 Горячие пельмени, бургеры, хот-доги и шаурма с доставкой в Кандалакше!',
@@ -489,6 +494,19 @@ export interface VkPostRecord {
   repostsCount?: number;
 }
 
+interface BroadcastHistoryRecord {
+  id: string;
+  createdAt: string;
+  isTest: boolean;
+  text: string;
+  imageUrl?: string;
+  channels: { telegram: boolean; max: boolean };
+  telegramTargeted: number;
+  telegramSent: number;
+  maxTargeted: number;
+  maxSent: number;
+}
+
 interface StoreDatabase {
   categories: CategoryRecord[];
   products: ProductRecord[];
@@ -499,8 +517,12 @@ interface StoreDatabase {
   telegramUpdateOffset?: number;
   lastDailyReportDate?: string;
   maxAdminChatIds?: string;
+  vkAdminChatIds?: string;
   phoneToTelegramChat?: Record<string, string>;
   phoneToMaxChat?: Record<string, string>;
+  telegramBotUsers?: string[];
+  maxBotUsers?: string[];
+  broadcastHistory?: BroadcastHistoryRecord[];
   visitAnalytics?: Record<string, DailyVisitRecord>;
   activityEvents?: ActivityEventRecord[];
 }
@@ -731,6 +753,7 @@ function normalizeSettings(raw?: Partial<StoreSettingsRecord>): StoreSettingsRec
         ? Math.max(0, Math.min(120, Math.round(r.maxReminderMinutes)))
         : DEFAULT_SETTINGS.maxReminderMinutes,
     deliveryReminderEnabled: r.deliveryReminderEnabled !== false,
+    vkNotifyNewOrders: r.vkNotifyNewOrders !== false,
 
     announcementEnabled: r.announcementEnabled === true,
     announcementText:
@@ -825,6 +848,26 @@ function loadStore(): StoreDatabase {
             : {}),
           ...(typeof parsed.maxAdminChatIds === 'string'
             ? { maxAdminChatIds: parsed.maxAdminChatIds }
+            : {}),
+          ...(typeof parsed.vkAdminChatIds === 'string'
+            ? { vkAdminChatIds: parsed.vkAdminChatIds }
+            : {}),
+          ...(Array.isArray(parsed.telegramBotUsers)
+            ? {
+                telegramBotUsers: parsed.telegramBotUsers.filter(
+                  (id): id is string => typeof id === 'string' && /^-?\d+$/.test(id.trim()),
+                ),
+              }
+            : {}),
+          ...(Array.isArray(parsed.maxBotUsers)
+            ? {
+                maxBotUsers: parsed.maxBotUsers.filter(
+                  (id): id is string => typeof id === 'string' && /^(?:(?:chat|user):)?-?\d+$/.test(id.trim()),
+                ),
+              }
+            : {}),
+          ...(Array.isArray(parsed.broadcastHistory)
+            ? { broadcastHistory: parsed.broadcastHistory.slice(0, 20) }
             : {}),
         };
       }
@@ -1603,6 +1646,121 @@ async function sendMaxOrderNotification(orderId: string): Promise<void> {
   );
 }
 
+// Notification-only VK Community sender (strictly text notifications, zero reports/keyboards)
+function parseVkPeerIdList(raw?: string): string[] {
+  if (!raw || typeof raw !== 'string') return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\s,;]+/)
+        .map((id) => id.trim())
+        .filter((id) => /^-?\d+$/.test(id)),
+    ),
+  );
+}
+
+function getVkCommunityTokenInfo(): {
+  token: string;
+  hasToken: boolean;
+  source: 'env' | 'saved' | 'none';
+  maskedToken: string;
+} {
+  const auth = loadAuthConfig();
+  const savedToken = auth.vkCommunityToken?.trim() || '';
+  const envToken = process.env.VK_COMMUNITY_TOKEN?.trim() || '';
+  const token = savedToken || envToken;
+  const source: 'env' | 'saved' | 'none' = savedToken ? 'saved' : envToken ? 'env' : 'none';
+  const maskedToken =
+    token.length >= 10
+      ? `${token.slice(0, 4)}••••${token.slice(-4)}`
+      : token
+        ? '••••'
+        : '';
+  return {
+    token,
+    hasToken: Boolean(token),
+    source,
+    maskedToken,
+  };
+}
+
+function getVkNotifyConfig(db?: StoreDatabase): { token: string; adminPeerIds: string[] } | null {
+  const token = getVkCommunityTokenInfo().token;
+  if (!token) return null;
+  const adminPeerIds = Array.from(
+    new Set([
+      ...parseVkPeerIdList(process.env.VK_ADMIN_CHAT_ID),
+      ...parseVkPeerIdList(db?.vkAdminChatIds),
+    ]),
+  );
+  return { token, adminPeerIds };
+}
+
+function htmlToVkPlainText(htmlText: string): string {
+  return htmlText
+    .replace(/<\/?(?:b|strong|i|em|u|s|code|pre)>/gi, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"');
+}
+
+async function sendVkCommunityMessage(peerId: string, htmlText: string): Promise<boolean> {
+  const token = getVkCommunityTokenInfo().token;
+  const cleanPeer = (peerId || '').trim();
+  if (!token || !cleanPeer || !/^-?\d+$/.test(cleanPeer)) return false;
+
+  const message = htmlToVkPlainText(htmlText).trim();
+  if (!message) return false;
+
+  try {
+    const params = new URLSearchParams();
+    params.set('peer_id', cleanPeer);
+    params.set('random_id', String(crypto.randomInt(1, 2147483647)));
+    params.set('message', message.slice(0, 4000));
+    params.set('access_token', token);
+    params.set('v', '5.199');
+
+    const res = await fetch('https://api.vk.com/method/messages.send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString(),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return false;
+    const json = (await res.json().catch(() => ({}))) as {
+      response?: unknown;
+      error?: { error_code?: number; error_msg?: string };
+    };
+    if (json.error) {
+      console.warn(`VK messages.send error (${cleanPeer}): ${json.error.error_code} ${json.error.error_msg}`);
+      return false;
+    }
+    return json.response !== undefined;
+  } catch (err) {
+    console.error(`VK messages.send request failed (${cleanPeer}):`, err);
+    return false;
+  }
+}
+
+async function sendVkOrderNotification(orderId: string): Promise<void> {
+  const db = loadStore();
+  const vkCfg = getVkNotifyConfig(db);
+  if (!vkCfg || vkCfg.adminPeerIds.length === 0) return;
+
+  const settings = normalizeSettings(db.settings);
+  if (!settings.vkNotifyNewOrders) return;
+
+  const order = db.orders.find((o) => o.id === orderId);
+  if (!order) return;
+
+  const text = buildTelegramOrderText(order);
+  await Promise.all(
+    vkCfg.adminPeerIds.map((peerId) => sendVkCommunityMessage(peerId, text)),
+  );
+}
+
 async function sendCustomerOrderConfirmation(order: OrderRecord): Promise<void> {
   const tgChatId = order.customerTelegramChatId;
   const maxChatId = order.customerMaxChatId;
@@ -1861,6 +2019,26 @@ async function sendMaxCancellationAlert(
 
   await Promise.all(
     maxCfg.adminRecipientIds.map((recipientId) => sendMaxMessage(recipientId, alertText)),
+  );
+}
+
+async function sendVkCancellationAlert(
+  order: OrderRecord,
+  actor: 'customer' | 'admin' = 'customer',
+): Promise<void> {
+  const db = loadStore();
+  const settings = normalizeSettings(db.settings);
+  if (!settings.vkNotifyNewOrders) return;
+  const vkCfg = getVkNotifyConfig(db);
+  if (!vkCfg || vkCfg.adminPeerIds.length === 0) return;
+
+  const alertText =
+    actor === 'customer'
+      ? buildCustomerCancellationAlertText(order)
+      : buildAdminOrderCancellationText(order);
+
+  await Promise.all(
+    vkCfg.adminPeerIds.map((peerId) => sendVkCommunityMessage(peerId, alertText)),
   );
 }
 
@@ -2523,6 +2701,7 @@ async function processTelegramCallbackQuery(
       void notifyCustomerOrderStatusChange(updatedOrder);
       if (nextStatus === 'Отменён') {
         void sendMaxCancellationAlert(updatedOrder, 'admin');
+        void sendVkCancellationAlert(updatedOrder, 'admin');
       }
     }
   } else if (cq.message?.message_id) {
@@ -2662,6 +2841,15 @@ async function processTelegramTextMessage(
   const trimmed = rawText.trim();
   const cmd = trimmed.split(/\s+/)[0].toLowerCase().split('@')[0];
   const isOwner = cfg.chatIds.includes(chatId);
+
+  if (!isOwner && /^-?\d+$/.test(chatId)) {
+    const db = loadStore();
+    const existing = Array.isArray(db.telegramBotUsers) ? db.telegramBotUsers : [];
+    if (!existing.includes(chatId)) {
+      db.telegramBotUsers = [...existing, chatId].slice(-5000);
+      saveStore(db);
+    }
+  }
 
   if (cmd === '/start' || cmd === '/app' || cmd === '/shop' || cmd === '/menu' || cmd === '/panel' || cmd === '/admin') {
     const publicUrl = getPublicAppUrl();
@@ -2973,6 +3161,7 @@ async function notifyNewOrder(order: OrderRecord): Promise<void> {
     await Promise.allSettled([
       sendTelegramOrderNotification(order.id),
       sendMaxOrderNotification(order.id),
+      sendVkOrderNotification(order.id),
       sendCustomerOrderConfirmation(order),
     ]);
   } catch (err) {
@@ -3486,9 +3675,13 @@ function startMaxOrderReminderScheduler(): void {
       const db = loadStore();
       const settings = normalizeSettings(db.settings);
       const maxCfg = getMaxConfig(db);
+      const vkCfg = getVkNotifyConfig(db);
       const tg = getTelegramConfig();
       const canSendMax = Boolean(
         settings.maxNotifyNewOrders && maxCfg && maxCfg.adminRecipientIds.length > 0,
+      );
+      const canSendVk = Boolean(
+        settings.vkNotifyNewOrders && vkCfg && vkCfg.adminPeerIds.length > 0,
       );
       const canSendTg = Boolean(settings.telegramNotifyNewOrders && tg);
 
@@ -3498,8 +3691,8 @@ function startMaxOrderReminderScheduler(): void {
       const unacceptedDue: Array<{ order: OrderRecord; elapsedMin: number }> = [];
       const deliveryDue: Array<{ order: OrderRecord; minutesLeft: number }> = [];
 
-      // 1. Unaccepted order reminder (MAX & Telegram)
-      if ((canSendMax || canSendTg) && settings.maxReminderMinutes > 0) {
+      // 1. Unaccepted order reminder (MAX, VK & Telegram)
+      if ((canSendMax || canSendVk || canSendTg) && settings.maxReminderMinutes > 0) {
         const thresholdMs = settings.maxReminderMinutes * 60 * 1000;
         const maxWindowMs = 180 * 60 * 1000; // Ignore historical orders older than 3h
 
@@ -3518,8 +3711,8 @@ function startMaxOrderReminderScheduler(): void {
         }
       }
 
-      // 2. 15-minute pre-delivery / pre-pickup reminder (MAX & Telegram)
-      if (settings.deliveryReminderEnabled && (canSendMax || canSendTg)) {
+      // 2. 15-minute pre-delivery / pre-pickup reminder (MAX, VK & Telegram)
+      if (settings.deliveryReminderEnabled && (canSendMax || canSendVk || canSendTg)) {
         const leadMs = 15 * 60 * 1000;
         const graceAfterStartMs = 10 * 60 * 1000;
         const minOrderAgeBeforeSlotMs = 17 * 60 * 1000;
@@ -3564,6 +3757,11 @@ function startMaxOrderReminderScheduler(): void {
             ...maxCfg.adminRecipientIds.map((recipientId) => sendMaxMessage(recipientId, text)),
           );
         }
+        if (canSendVk && vkCfg) {
+          sends.push(
+            ...vkCfg.adminPeerIds.map((peerId) => sendVkCommunityMessage(peerId, text)),
+          );
+        }
         if (canSendTg && tg) {
           sends.push(...tg.chatIds.map((chatId) => sendTelegramMessage(chatId, text)));
         }
@@ -3576,6 +3774,11 @@ function startMaxOrderReminderScheduler(): void {
         if (canSendMax && maxCfg) {
           sends.push(
             ...maxCfg.adminRecipientIds.map((recipientId) => sendMaxMessage(recipientId, text)),
+          );
+        }
+        if (canSendVk && vkCfg) {
+          sends.push(
+            ...vkCfg.adminPeerIds.map((peerId) => sendVkCommunityMessage(peerId, text)),
           );
         }
         if (canSendTg && tg) {
@@ -3690,6 +3893,9 @@ async function startServer() {
         : {}),
       ...(typeof body.deliveryReminderEnabled === 'boolean'
         ? { deliveryReminderEnabled: body.deliveryReminderEnabled }
+        : {}),
+      ...(typeof body.vkNotifyNewOrders === 'boolean'
+        ? { vkNotifyNewOrders: body.vkNotifyNewOrders }
         : {}),
 
       ...(typeof body.announcementEnabled === 'boolean'
@@ -3908,6 +4114,741 @@ async function startServer() {
     }
 
     res.json({ ok: true, sentTo });
+  });
+
+  // --- Notification-only VK Community endpoints ---
+  app.get('/api/admin/vk-notifications', requireAdmin, (_req, res) => {
+    const db = loadStore();
+    const tokenInfo = getVkCommunityTokenInfo();
+    res.json({
+      vkChatIds: typeof db.vkAdminChatIds === 'string' ? db.vkAdminChatIds : '',
+      tokenInfo: {
+        hasToken: tokenInfo.hasToken,
+        maskedToken: tokenInfo.maskedToken,
+        source: tokenInfo.source,
+      },
+    });
+  });
+
+  app.put('/api/admin/vk-notifications', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const body = (req.body || {}) as {
+      vkChatIds?: unknown;
+      vkCommunityToken?: unknown;
+      clearToken?: unknown;
+    };
+
+    if (typeof body.vkChatIds === 'string') {
+      const sanitized = parseVkPeerIdList(body.vkChatIds).slice(0, 20).join(', ');
+      db.vkAdminChatIds = sanitized;
+      saveStore(db);
+    }
+
+    if (body.clearToken === true) {
+      const auth = loadAuthConfig();
+      delete auth.vkCommunityToken;
+      saveAuthConfig(auth);
+    } else if (typeof body.vkCommunityToken === 'string' && body.vkCommunityToken.trim()) {
+      const cleanToken = body.vkCommunityToken.trim().slice(0, 512);
+      const auth = loadAuthConfig();
+      auth.vkCommunityToken = cleanToken;
+      saveAuthConfig(auth);
+    }
+
+    const tokenInfo = getVkCommunityTokenInfo();
+    res.json({
+      vkChatIds: typeof db.vkAdminChatIds === 'string' ? db.vkAdminChatIds : '',
+      tokenInfo: {
+        hasToken: tokenInfo.hasToken,
+        maskedToken: tokenInfo.maskedToken,
+        source: tokenInfo.source,
+      },
+    });
+  });
+
+  app.get('/api/admin/vk-chats', requireAdmin, async (_req, res) => {
+    const token = getVkCommunityTokenInfo().token;
+    if (!token) {
+      res.json({
+        configured: false,
+        recipients: [],
+        error: 'Сначала вставьте ключ доступа сообщества ВК выше и сохраните настройки',
+      });
+      return;
+    }
+
+    try {
+      const params = new URLSearchParams();
+      params.set('count', '40');
+      params.set('extended', '1');
+      params.set('access_token', token);
+      params.set('v', '5.199');
+
+      const resp = await fetch('https://api.vk.com/method/messages.getConversations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+        signal: AbortSignal.timeout(8000),
+      });
+      const json = (await resp.json()) as {
+        response?: {
+          items?: Array<{
+            conversation?: {
+              peer?: { id?: number; type?: string };
+              chat_settings?: { title?: string };
+            };
+          }>;
+          profiles?: Array<{
+            id?: number;
+            first_name?: string;
+            last_name?: string;
+            screen_name?: string;
+          }>;
+        };
+        error?: { error_code?: number; error_msg?: string };
+      };
+
+      if (json.error) {
+        const code = json.error.error_code;
+        const msg =
+          code === 5
+            ? 'Ключ сообщества ВК недействителен — проверьте правильность ключа.'
+            : code === 15 || code === 27
+              ? 'У ключа нет прав на сообщения сообщества или в группе ВК выключены сообщения.'
+              : `Ошибка VK API (${code}): ${json.error.error_msg || 'неизвестная ошибка'}`;
+        res.json({ configured: true, recipients: [], error: msg });
+        return;
+      }
+
+      const profilesMap = new Map<number, string>();
+      for (const p of json.response?.profiles || []) {
+        if (typeof p.id !== 'number') continue;
+        const full = [p.first_name, p.last_name].filter(Boolean).join(' ').trim();
+        const label = [full, p.screen_name ? `@${p.screen_name}` : ''].filter(Boolean).join(' ');
+        if (label) profilesMap.set(p.id, label);
+      }
+
+      const recipients: Array<{ id: string; label: string; kind: 'user' | 'chat' }> = [];
+      const seen = new Set<string>();
+      for (const item of json.response?.items || []) {
+        const peer = item.conversation?.peer;
+        if (!peer || typeof peer.id !== 'number') continue;
+        const idStr = String(peer.id);
+        if (seen.has(idStr)) continue;
+        seen.add(idStr);
+        const kind: 'user' | 'chat' = peer.type === 'chat' || peer.id >= 2000000000 ? 'chat' : 'user';
+        const title = item.conversation?.chat_settings?.title;
+        const label =
+          kind === 'chat'
+            ? title
+              ? `${title} (беседа)`
+              : `Беседа ${idStr}`
+            : profilesMap.get(peer.id) || `Пользователь ${idStr}`;
+        recipients.push({ id: idStr, label, kind });
+      }
+
+      res.json({ configured: true, recipients });
+    } catch {
+      res.json({ configured: true, recipients: [], error: 'Не удалось связаться с API ВКонтакте' });
+    }
+  });
+
+  app.post('/api/admin/vk-test', requireAdmin, async (req, res) => {
+    const db = loadStore();
+    const token = getVkCommunityTokenInfo().token;
+    if (!token) {
+      res.status(400).json({ ok: false, error: 'Сначала вставьте ключ доступа сообщества ВК и сохраните' });
+      return;
+    }
+
+    const body = (req.body || {}) as { vkChatIds?: unknown };
+    const draftIds = parseVkPeerIdList(typeof body.vkChatIds === 'string' ? body.vkChatIds : '');
+    const envIds = parseVkPeerIdList(process.env.VK_ADMIN_CHAT_ID);
+    const savedIds = parseVkPeerIdList(db.vkAdminChatIds);
+    const targets = Array.from(new Set([...draftIds, ...envIds, ...savedIds]));
+
+    if (targets.length === 0) {
+      res.status(400).json({
+        ok: false,
+        error: 'Укажите хотя бы один ID получателя (нажмите «Найти ID из сообщений группе»)',
+      });
+      return;
+    }
+
+    const text =
+      '✅ Тестовое уведомление от магазина «ПИКНИК»\nСвязь с сообществом ВКонтакте настроена — заказы, отмены и напоминания будут приходить сюда.';
+    const results = await Promise.all(targets.map((id) => sendVkCommunityMessage(id, text)));
+    const sentTo = results.filter(Boolean).length;
+
+    if (sentTo === 0) {
+      res.status(502).json({
+        ok: false,
+        sentTo: 0,
+        error:
+          'Не удалось отправить сообщение в ВК. Проверьте права ключа (сообщения сообщества) и что вы уже написали в свою группу.',
+      });
+      return;
+    }
+
+    res.json({ ok: true, sentTo });
+  });
+
+  // --- Broadcasts (Telegram + MAX with optional image attachment) ---
+  function isPublicHttpsUrl(raw: string): boolean {
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== 'https:') return false;
+      const host = u.hostname.toLowerCase();
+      if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '0.0.0.0' ||
+        host.endsWith('.local') ||
+        host.startsWith('10.') ||
+        host.startsWith('192.168.') ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+        host.startsWith('169.254.') ||
+        host === '::1'
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function resolveLocalBroadcastImage(imageUrl: string): {
+    buffer: Buffer;
+    mimeType: string;
+    filename: string;
+  } | null {
+    const clean = imageUrl.trim();
+    if (!clean.startsWith('/uploads/')) return null;
+    const base = path.basename(clean);
+    if (!base || base !== clean.slice('/uploads/'.length)) return null;
+    const filePath = path.join(UPLOADS_DIR, base);
+    if (!filePath.startsWith(UPLOADS_DIR) || !fs.existsSync(filePath)) return null;
+    const buffer = fs.readFileSync(filePath);
+    if (buffer.length === 0 || buffer.length > 8 * 1024 * 1024) return null;
+    const ext = path.extname(base).toLowerCase();
+    const mimeType =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+          ? 'image/webp'
+          : ext === '.gif'
+            ? 'image/gif'
+            : 'image/jpeg';
+    return { buffer, mimeType, filename: base };
+  }
+
+  async function resolveBroadcastImageSource(imageUrl: string): Promise<{
+    localFile: { buffer: Buffer; mimeType: string; filename: string } | null;
+    externalUrl: string | null;
+  }> {
+    const clean = imageUrl.trim();
+    if (!clean) return { localFile: null, externalUrl: null };
+    const localFile = resolveLocalBroadcastImage(clean);
+    if (localFile) return { localFile, externalUrl: null };
+    if (isPublicHttpsUrl(clean)) {
+      return { localFile: null, externalUrl: clean };
+    }
+    throw new Error('Некорректный URL изображения (загрузите файл или укажите публичную https:// ссылку)');
+  }
+
+  async function syncMaxBotUsersFromUpdates(): Promise<void> {
+    const token = getMaxBotTokenInfo().token;
+    if (!token) return;
+    const hosts = ['https://platform-api2.max.ru', 'https://platform-api.max.ru'];
+    for (const host of hosts) {
+      try {
+        const resp = await fetch(`${host}/updates?limit=100&timeout=0`, {
+          headers: { Authorization: token },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!resp.ok) continue;
+        const json = (await resp.json()) as {
+          updates?: Array<{
+            user?: { user_id?: number | string };
+            message?: { sender?: { user_id?: number | string } };
+          }>;
+        };
+        const discovered = new Set<string>();
+        for (const upd of json.updates || []) {
+          const uid = upd.user?.user_id ?? upd.message?.sender?.user_id;
+          if (uid !== undefined && uid !== null && /^-?\d+$/.test(String(uid))) {
+            discovered.add(String(uid));
+          }
+        }
+        if (discovered.size > 0) {
+          const db = loadStore();
+          const current = new Set(Array.isArray(db.maxBotUsers) ? db.maxBotUsers : []);
+          let changed = false;
+          for (const id of discovered) {
+            if (!current.has(id)) {
+              current.add(id);
+              changed = true;
+            }
+          }
+          if (changed) {
+            db.maxBotUsers = Array.from(current).slice(-5000);
+            saveStore(db);
+          }
+        }
+        break;
+      } catch {
+        // Ignore transient errors
+      }
+    }
+  }
+
+  function collectBroadcastAudience(db: StoreDatabase) {
+    const tgCfg = getTelegramConfig();
+    const maxCfg = getMaxConfig(db);
+    const customersDb = loadCustomersDb();
+
+    const adminTgSet = new Set(tgCfg?.chatIds || []);
+    const adminMaxRaw = maxCfg?.adminRecipientIds || [];
+    const adminMaxNormalized = new Set<string>();
+    for (const rawId of adminMaxRaw) {
+      adminMaxNormalized.add(rawId);
+      adminMaxNormalized.add(rawId.replace(/^(?:user|chat):/, ''));
+    }
+
+    const tgCustomers = new Set<string>();
+    const addTg = (raw?: string | null) => {
+      const id = typeof raw === 'string' ? raw.trim() : '';
+      if (!id || !/^-?\d+$/.test(id)) return;
+      if (adminTgSet.has(id)) return;
+      tgCustomers.add(id);
+    };
+
+    for (const id of Object.values(db.phoneToTelegramChat || {})) addTg(id);
+    for (const id of db.telegramBotUsers || []) addTg(id);
+    for (const ord of db.orders || []) addTg(ord.customerTelegramChatId);
+    for (const key of Object.keys(customersDb.profiles || {})) {
+      if (key.startsWith('telegram:')) addTg(key.slice('telegram:'.length));
+    }
+
+    const maxCustomers = new Set<string>();
+    const addMax = (raw?: string | null) => {
+      const id = typeof raw === 'string' ? raw.trim() : '';
+      if (!id || !/^(?:(?:chat|user):)?-?\d+$/.test(id)) return;
+      if (id.startsWith('chat:')) return;
+      const stripped = id.replace(/^(?:user|chat):/, '');
+      if (adminMaxNormalized.has(id) || adminMaxNormalized.has(stripped)) return;
+      maxCustomers.add(stripped);
+    };
+
+    for (const id of Object.values(db.phoneToMaxChat || {})) addMax(id);
+    for (const id of db.maxBotUsers || []) addMax(id);
+    for (const ord of db.orders || []) addMax(ord.customerMaxChatId);
+    for (const key of Object.keys(customersDb.profiles || {})) {
+      if (key.startsWith('max:')) addMax(key.slice('max:'.length));
+    }
+
+    return {
+      telegramCustomers: Array.from(tgCustomers),
+      maxCustomers: Array.from(maxCustomers),
+      adminTelegramIds: tgCfg?.chatIds || [],
+      adminMaxIds: maxCfg?.adminRecipientIds || [],
+      telegramConfigured: Boolean(tgCfg),
+      maxConfigured: Boolean(getMaxBotTokenInfo().token),
+    };
+  }
+
+  async function uploadImageToMax(
+    maxToken: string,
+    file: { buffer: Buffer; mimeType: string; filename: string },
+  ): Promise<Record<string, unknown> | null> {
+    const hosts = ['https://platform-api2.max.ru', 'https://platform-api.max.ru'];
+    for (const host of hosts) {
+      try {
+        const initRes = await fetch(`${host}/uploads?type=image`, {
+          method: 'POST',
+          headers: { Authorization: maxToken },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!initRes.ok) continue;
+        const initData = (await initRes.json()) as { url?: string; token?: string };
+        if (!initData.url) continue;
+
+        const form = new FormData();
+        const blob = new Blob([new Uint8Array(file.buffer)], { type: file.mimeType });
+        form.append('data', blob, file.filename);
+
+        const uploadRes = await fetch(initData.url, {
+          method: 'POST',
+          headers: { Authorization: maxToken },
+          body: form,
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!uploadRes.ok) continue;
+        const uploadJson = (await uploadRes.json().catch(() => ({}))) as Record<string, unknown>;
+        if (uploadJson && (uploadJson.photos || uploadJson.token)) {
+          return uploadJson;
+        }
+        if (initData.token) {
+          return { token: initData.token };
+        }
+      } catch (err) {
+        console.error('MAX image upload failed:', err);
+      }
+    }
+    return null;
+  }
+
+  async function fetchExternalImageAsFile(url: string): Promise<{
+    buffer: Buffer;
+    mimeType: string;
+    filename: string;
+  } | null> {
+    try {
+      const resp = await fetch(url, { signal: AbortSignal.timeout(10000) });
+      if (!resp.ok) return null;
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.startsWith('image/')) return null;
+      const arr = await resp.arrayBuffer();
+      if (arr.byteLength === 0 || arr.byteLength > 8 * 1024 * 1024) return null;
+      const mimeType = contentType.split(';')[0].trim();
+      const ext =
+        mimeType === 'image/png'
+          ? 'png'
+          : mimeType === 'image/webp'
+            ? 'webp'
+            : mimeType === 'image/gif'
+              ? 'gif'
+              : 'jpg';
+      return { buffer: Buffer.from(arr), mimeType, filename: `broadcast.${ext}` };
+    } catch {
+      return null;
+    }
+  }
+
+  async function sendMaxMessageWithOptionalAttachment(
+    recipientId: string,
+    rawText: string,
+    attachmentPayload: Record<string, unknown> | null,
+  ): Promise<boolean> {
+    const maxToken = getMaxBotTokenInfo().token;
+    const rawTarget = (recipientId || '').trim();
+    if (!maxToken || !rawTarget) return false;
+    if (!attachmentPayload) {
+      return sendMaxMessage(rawTarget, escapeHtml(rawText));
+    }
+
+    let paramOrder: Array<'user_id' | 'chat_id'> = ['user_id', 'chat_id'];
+    let cleanId = rawTarget;
+    if (rawTarget.startsWith('chat:')) {
+      cleanId = rawTarget.slice(5).trim();
+      paramOrder = ['chat_id'];
+    } else if (rawTarget.startsWith('user:')) {
+      cleanId = rawTarget.slice(5).trim();
+      paramOrder = ['user_id'];
+    } else if (rawTarget.startsWith('-')) {
+      paramOrder = ['chat_id', 'user_id'];
+    }
+    if (!cleanId) return false;
+
+    const baseUrls = ['https://platform-api2.max.ru/messages', 'https://platform-api.max.ru/messages'];
+    const htmlBody = rawText ? escapeHtml(rawText) : '';
+
+    for (const paramName of paramOrder) {
+      let sawNetworkFailure = false;
+      for (const baseUrl of baseUrls) {
+        const url = `${baseUrl}?${paramName}=${encodeURIComponent(cleanId)}`;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const res = await fetch(url, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: maxToken,
+              },
+              signal: AbortSignal.timeout(10000),
+              body: JSON.stringify({
+                ...(htmlBody ? { text: htmlBody, format: 'html' } : {}),
+                attachments: [{ type: 'image', payload: attachmentPayload }],
+              }),
+            });
+            if (res.ok) return true;
+            const errText = await res.text().catch(() => '');
+            if (res.status === 400 && errText.includes('attachment.not.ready') && attempt < 2) {
+              await new Promise((r) => setTimeout(r, 1500));
+              continue;
+            }
+            if (res.status === 400 && htmlBody) {
+              const plainRes = await fetch(url, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: maxToken,
+                },
+                signal: AbortSignal.timeout(10000),
+                body: JSON.stringify({
+                  text: rawText,
+                  attachments: [{ type: 'image', payload: attachmentPayload }],
+                }),
+              });
+              if (plainRes.ok) return true;
+            }
+            if (res.status >= 400 && res.status < 500) {
+              break;
+            }
+          } catch {
+            sawNetworkFailure = true;
+          }
+          break;
+        }
+      }
+      if (!sawNetworkFailure && paramOrder.length === 1) break;
+    }
+    return false;
+  }
+
+  app.get('/api/admin/broadcast/recipients', requireAdmin, async (_req, res) => {
+    await syncMaxBotUsersFromUpdates();
+    const db = loadStore();
+    const audience = collectBroadcastAudience(db);
+    res.json({
+      telegramCount: audience.telegramCustomers.length,
+      maxCount: audience.maxCustomers.length,
+      totalCount: audience.telegramCustomers.length + audience.maxCustomers.length,
+      adminTelegramCount: audience.adminTelegramIds.length,
+      adminMaxCount: audience.adminMaxIds.length,
+      telegramConfigured: audience.telegramConfigured,
+      maxConfigured: audience.maxConfigured,
+      history: Array.isArray(db.broadcastHistory) ? db.broadcastHistory.slice(0, 10) : [],
+    });
+  });
+
+  app.post('/api/admin/broadcast', requireAdmin, async (req, res) => {
+    const body = (req.body || {}) as {
+      text?: unknown;
+      imageUrl?: unknown;
+      channels?: { telegram?: unknown; max?: unknown };
+      mode?: unknown;
+      includeAdmins?: unknown;
+    };
+
+    const rawText = typeof body.text === 'string' ? body.text.trim().slice(0, 3500) : '';
+    const rawImageUrl = typeof body.imageUrl === 'string' ? body.imageUrl.trim().slice(0, 1000) : '';
+    const sendToTelegram = body.channels?.telegram !== false;
+    const sendToMax = body.channels?.max !== false;
+    const isTest = body.mode === 'test';
+    const includeAdmins = body.includeAdmins === true;
+
+    if (!rawText && !rawImageUrl) {
+      res.status(400).json({ error: 'Введите текст сообщения или прикрепите изображение' });
+      return;
+    }
+    if (!sendToTelegram && !sendToMax) {
+      res.status(400).json({ error: 'Выберите хотя бы один канал: Telegram или MAX' });
+      return;
+    }
+
+    let imageSource: {
+      localFile: { buffer: Buffer; mimeType: string; filename: string } | null;
+      externalUrl: string | null;
+    };
+    try {
+      imageSource = await resolveBroadcastImageSource(rawImageUrl);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Не удалось обработать изображение',
+      });
+      return;
+    }
+
+    if (!isTest) {
+      await syncMaxBotUsersFromUpdates();
+    }
+    const db = loadStore();
+    const audience = collectBroadcastAudience(db);
+    const tgCfg = getTelegramConfig();
+    const maxToken = getMaxBotTokenInfo().token;
+
+    const tgTargets = sendToTelegram && tgCfg
+      ? isTest
+        ? audience.adminTelegramIds
+        : Array.from(
+            new Set([
+              ...audience.telegramCustomers,
+              ...(includeAdmins ? audience.adminTelegramIds : []),
+            ]),
+          )
+      : [];
+
+    const maxTargets = sendToMax && maxToken
+      ? isTest
+        ? audience.adminMaxIds
+        : Array.from(
+            new Set([
+              ...audience.maxCustomers,
+              ...(includeAdmins ? audience.adminMaxIds : []),
+            ]),
+          )
+      : [];
+
+    if (tgTargets.length === 0 && maxTargets.length === 0) {
+      res.status(400).json({
+        error: isTest
+          ? 'Нет настроенных чатов администраторов для тестовой отправки'
+          : 'Пока нет ни одного получателя с привязанным Telegram или MAX',
+      });
+      return;
+    }
+
+    const htmlText = rawText ? escapeHtml(rawText) : '';
+    let telegramSent = 0;
+    let cachedTgFileId: string | null = null;
+
+    if (tgTargets.length > 0 && tgCfg) {
+      for (const chatId of tgTargets) {
+        let ok = false;
+        try {
+          if (imageSource.localFile || imageSource.externalUrl) {
+            const captionFits = htmlText.length <= 1024;
+            if (cachedTgFileId || imageSource.externalUrl) {
+              const photoRef = cachedTgFileId || imageSource.externalUrl!;
+              const photoRes = await fetch(`https://api.telegram.org/bot${tgCfg.token}/sendPhoto`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: AbortSignal.timeout(12000),
+                body: JSON.stringify({
+                  chat_id: chatId,
+                  photo: photoRef,
+                  ...(htmlText && captionFits ? { caption: htmlText, parse_mode: 'HTML' } : {}),
+                }),
+              });
+              if (photoRes.ok) {
+                const payload = (await photoRes.json().catch(() => ({}))) as {
+                  result?: { photo?: Array<{ file_id?: string }> };
+                };
+                const photos = payload.result?.photo;
+                if (Array.isArray(photos) && photos.length > 0 && photos[photos.length - 1]?.file_id) {
+                  cachedTgFileId = photos[photos.length - 1].file_id!;
+                }
+                ok = true;
+              }
+            } else if (imageSource.localFile) {
+              const form = new FormData();
+              form.append('chat_id', chatId);
+              form.append(
+                'photo',
+                new Blob([new Uint8Array(imageSource.localFile.buffer)], {
+                  type: imageSource.localFile.mimeType,
+                }),
+                imageSource.localFile.filename,
+              );
+              if (htmlText && captionFits) {
+                form.append('caption', htmlText);
+                form.append('parse_mode', 'HTML');
+              }
+              const photoRes = await fetch(`https://api.telegram.org/bot${tgCfg.token}/sendPhoto`, {
+                method: 'POST',
+                body: form,
+                signal: AbortSignal.timeout(15000),
+              });
+              if (photoRes.ok) {
+                const payload = (await photoRes.json().catch(() => ({}))) as {
+                  result?: { photo?: Array<{ file_id?: string }> };
+                };
+                const photos = payload.result?.photo;
+                if (Array.isArray(photos) && photos.length > 0 && photos[photos.length - 1]?.file_id) {
+                  cachedTgFileId = photos[photos.length - 1].file_id!;
+                }
+                ok = true;
+              }
+            }
+            if (ok && htmlText && !captionFits) {
+              await sendTelegramMessage(chatId, htmlText);
+            }
+          } else if (htmlText) {
+            ok = await sendTelegramMessage(chatId, htmlText);
+          }
+        } catch {
+          ok = false;
+        }
+        if (ok) telegramSent += 1;
+        if (tgTargets.length > 1) {
+          await new Promise((r) => setTimeout(r, 45));
+        }
+      }
+    }
+
+    let maxSent = 0;
+    if (maxTargets.length > 0 && maxToken) {
+      let maxAttachmentPayload: Record<string, unknown> | null = null;
+      if (imageSource.localFile) {
+        maxAttachmentPayload = await uploadImageToMax(maxToken, imageSource.localFile);
+      } else if (imageSource.externalUrl) {
+        const fetched = await fetchExternalImageAsFile(imageSource.externalUrl);
+        maxAttachmentPayload = fetched
+          ? await uploadImageToMax(maxToken, fetched)
+          : { url: imageSource.externalUrl };
+      }
+
+      if ((imageSource.localFile || imageSource.externalUrl) && !maxAttachmentPayload) {
+        // Fallback: do not silently drop if MAX upload fails, abort MAX with helpful error if only MAX selected
+        if (tgTargets.length === 0) {
+          res.status(502).json({
+            error: 'Не удалось загрузить изображение на серверы MAX. Попробуйте другое фото или отправьте только текст.',
+          });
+          return;
+        }
+      } else {
+        for (const recipientId of maxTargets) {
+          const ok = await sendMaxMessageWithOptionalAttachment(
+            recipientId,
+            rawText,
+            maxAttachmentPayload,
+          );
+          if (ok) maxSent += 1;
+          if (maxTargets.length > 1) {
+            await new Promise((r) => setTimeout(r, 45));
+          }
+        }
+      }
+    }
+
+    const record: BroadcastHistoryRecord = {
+      id: `bc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: new Date().toISOString(),
+      isTest,
+      text: rawText,
+      ...(rawImageUrl ? { imageUrl: rawImageUrl } : {}),
+      channels: { telegram: sendToTelegram, max: sendToMax },
+      telegramTargeted: tgTargets.length,
+      telegramSent,
+      maxTargeted: maxTargets.length,
+      maxSent,
+    };
+
+    const latestDb = loadStore();
+    latestDb.broadcastHistory = [
+      record,
+      ...(Array.isArray(latestDb.broadcastHistory) ? latestDb.broadcastHistory : []),
+    ].slice(0, 15);
+    saveStore(latestDb);
+
+    res.json({
+      ok: true,
+      mode: isTest ? 'test' : 'all',
+      telegram: {
+        targeted: tgTargets.length,
+        sent: telegramSent,
+        failed: Math.max(0, tgTargets.length - telegramSent),
+      },
+      max: {
+        targeted: maxTargets.length,
+        sent: maxSent,
+        failed: Math.max(0, maxTargets.length - maxSent),
+      },
+      record,
+      history: latestDb.broadcastHistory.slice(0, 10),
+    });
   });
 
   async function sendTelegramContestDrawReport(draw: ContestDrawHistoryRecord): Promise<number> {
@@ -5283,6 +6224,7 @@ async function startServer() {
     await Promise.allSettled([
       sendTelegramCustomerCancellationAlert(db.orders[idx]),
       sendMaxCancellationAlert(db.orders[idx], 'customer'),
+      sendVkCancellationAlert(db.orders[idx], 'customer'),
       syncTelegramOrderMessages(db.orders[idx]),
     ]);
     void notifyCustomerOrderStatusChange(db.orders[idx]);
@@ -5469,6 +6411,20 @@ async function startServer() {
     const resolvedTelegramChatId = rawCustomerTgId || (normalizedPhone ? db.phoneToTelegramChat[normalizedPhone] : undefined);
     const resolvedMaxChatId = rawCustomerMaxId || (normalizedPhone ? db.phoneToMaxChat[normalizedPhone] : undefined);
 
+    if (resolvedTelegramChatId && /^-?\d+$/.test(resolvedTelegramChatId)) {
+      const tgUsers = Array.isArray(db.telegramBotUsers) ? db.telegramBotUsers : [];
+      if (!tgUsers.includes(resolvedTelegramChatId)) {
+        db.telegramBotUsers = [...tgUsers, resolvedTelegramChatId].slice(-5000);
+      }
+    }
+    if (resolvedMaxChatId && /^(?:(?:chat|user):)?-?\d+$/.test(resolvedMaxChatId)) {
+      const strippedMax = resolvedMaxChatId.replace(/^(?:chat|user):/, '');
+      const maxUsers = Array.isArray(db.maxBotUsers) ? db.maxBotUsers : [];
+      if (!maxUsers.includes(strippedMax)) {
+        db.maxBotUsers = [...maxUsers, strippedMax].slice(-5000);
+      }
+    }
+
     const orderNumber = `П-${1001 + db.orders.length}`;
     const createdIso = new Date().toISOString();
     const newOrder: OrderRecord = {
@@ -5596,6 +6552,7 @@ async function startServer() {
         void notifyCustomerOrderStatusChange(db.orders[idx]);
         if (status === 'Отменён') {
           void sendMaxCancellationAlert(db.orders[idx], 'admin');
+          void sendVkCancellationAlert(db.orders[idx], 'admin');
         }
       }
       if (typeof total === 'number' && Math.round(total) !== prevTotal) {

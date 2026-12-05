@@ -70,6 +70,7 @@ type SettingsSubTab =
   | 'checkout'
   | 'contacts'
   | 'notifications'
+  | 'broadcast'
   | 'announcement'
   | 'vk'
   | 'contest';
@@ -123,6 +124,30 @@ interface AdminContestPayload {
   totalTickets: number;
   eligiblePreview: AdminContestEligibleOrder[];
   telegramSentTo?: number;
+}
+
+interface BroadcastHistoryItem {
+  id: string;
+  createdAt: string;
+  isTest: boolean;
+  text: string;
+  imageUrl?: string;
+  channels: { telegram: boolean; max: boolean };
+  telegramTargeted: number;
+  telegramSent: number;
+  maxTargeted: number;
+  maxSent: number;
+}
+
+interface BroadcastAudiencePayload {
+  telegramCount: number;
+  maxCount: number;
+  totalCount: number;
+  adminTelegramCount: number;
+  adminMaxCount: number;
+  telegramConfigured: boolean;
+  maxConfigured: boolean;
+  history: BroadcastHistoryItem[];
 }
 
 function toLocalDateStr(d: Date): string {
@@ -589,6 +614,310 @@ export function AdminPanelModal({
     }
   };
 
+  // VK notification-only community token & recipient peer IDs
+  const [vkNotifyChatIdsDraft, setVkNotifyChatIdsDraft] = useState<string>('');
+  const [vkCommunityTokenInfo, setVkCommunityTokenInfo] = useState<{
+    hasToken: boolean;
+    maskedToken: string;
+    source: 'env' | 'saved' | 'none';
+  }>({
+    hasToken: false,
+    maskedToken: '',
+    source: 'none',
+  });
+  const [vkCommunityTokenInput, setVkCommunityTokenInput] = useState<string>('');
+  const [showVkCommunityTokenInput, setShowVkCommunityTokenInput] = useState(false);
+  const [vkNotifyTokenSaving, setVkNotifyTokenSaving] = useState(false);
+  const [vkNotifyChatsLoading, setVkNotifyChatsLoading] = useState(false);
+  const [vkNotifyTesting, setVkNotifyTesting] = useState(false);
+  const [vkDiscoveredChats, setVkDiscoveredChats] = useState<
+    Array<{ id: string; label: string; kind: 'chat' | 'user' }>
+  >([]);
+  const [vkNotifyChatsHint, setVkNotifyChatsHint] = useState<string>('');
+
+  const fetchAdminVkNotifications = useCallback(async (tokenOverride?: string | null) => {
+    const token = tokenOverride !== undefined ? tokenOverride : adminTokenRef.current;
+    try {
+      const res = await fetch('/api/admin/vk-notifications', {
+        credentials: 'include',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        vkChatIds?: string;
+        tokenInfo?: { hasToken: boolean; maskedToken: string; source: 'env' | 'saved' | 'none' };
+      };
+      setVkNotifyChatIdsDraft(typeof data.vkChatIds === 'string' ? data.vkChatIds : '');
+      if (data.tokenInfo) {
+        setVkCommunityTokenInfo(data.tokenInfo);
+      }
+    } catch {
+      // Keep current VK recipients draft
+    }
+  }, []);
+
+  const saveVkNotificationsConfig = async (opts?: {
+    clearToken?: boolean;
+    successMsg?: string;
+  }): Promise<boolean> => {
+    const trimmedToken = vkCommunityTokenInput.trim();
+    const res = await fetch('/api/admin/vk-notifications', {
+      method: 'PUT',
+      credentials: 'include',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        vkChatIds: vkNotifyChatIdsDraft,
+        ...(trimmedToken && !opts?.clearToken ? { vkCommunityToken: trimmedToken } : {}),
+        ...(opts?.clearToken ? { clearToken: true } : {}),
+      }),
+    });
+    if (res.status === 401) {
+      handleUnauthorized();
+      return false;
+    }
+    if (!res.ok) {
+      throw new Error('Не удалось сохранить настройки уведомлений ВК');
+    }
+    const data = (await res.json()) as {
+      vkChatIds?: string;
+      tokenInfo?: { hasToken: boolean; maskedToken: string; source: 'env' | 'saved' | 'none' };
+    };
+    if (typeof data.vkChatIds === 'string') {
+      setVkNotifyChatIdsDraft(data.vkChatIds);
+    }
+    if (data.tokenInfo) {
+      setVkCommunityTokenInfo(data.tokenInfo);
+    }
+    if (trimmedToken || opts?.clearToken) {
+      setVkCommunityTokenInput('');
+    }
+    if (opts?.successMsg) {
+      notify(opts.successMsg);
+    }
+    return true;
+  };
+
+  const handleSaveVkCommunityTokenOnly = async () => {
+    if (!vkCommunityTokenInput.trim()) return;
+    setVkNotifyTokenSaving(true);
+    setVkNotifyChatsHint('');
+    try {
+      await saveVkNotificationsConfig({ successMsg: 'Ключ сообщества ВК сохранён' });
+    } catch (err) {
+      setVkNotifyChatsHint(err instanceof Error ? err.message : 'Не удалось сохранить ключ ВК');
+    } finally {
+      setVkNotifyTokenSaving(false);
+    }
+  };
+
+  const handleClearVkCommunityToken = async () => {
+    setVkNotifyTokenSaving(true);
+    setVkNotifyChatsHint('');
+    try {
+      await saveVkNotificationsConfig({
+        clearToken: true,
+        successMsg: 'Сохранённый ключ сообщества ВК удалён',
+      });
+    } catch (err) {
+      setVkNotifyChatsHint(err instanceof Error ? err.message : 'Не удалось удалить ключ ВК');
+    } finally {
+      setVkNotifyTokenSaving(false);
+    }
+  };
+
+  const handleFindVkChats = async () => {
+    setVkNotifyChatsLoading(true);
+    setVkNotifyChatsHint('');
+    try {
+      if (vkCommunityTokenInput.trim()) {
+        const savedOk = await saveVkNotificationsConfig();
+        if (!savedOk) return;
+      }
+      const res = await fetch('/api/admin/vk-chats', {
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = (await res.json()) as {
+        configured?: boolean;
+        recipients?: Array<{ id: string; label: string; kind: 'chat' | 'user' }>;
+        error?: string;
+      };
+      if (!data.configured) {
+        setVkDiscoveredChats([]);
+        setVkNotifyChatsHint(
+          data.error || 'Сначала вставьте ключ доступа сообщества ВК выше.',
+        );
+        return;
+      }
+      const list = Array.isArray(data.recipients) ? data.recipients : [];
+      setVkDiscoveredChats(list);
+      if (list.length === 0) {
+        setVkNotifyChatsHint(
+          data.error ||
+            'Диалоги не найдены. Напишите любое сообщение в вашу группу ВК, затем нажмите кнопку ещё раз.',
+        );
+      }
+    } catch {
+      setVkNotifyChatsHint('Не удалось получить список диалогов из ВКонтакте');
+    } finally {
+      setVkNotifyChatsLoading(false);
+    }
+  };
+
+  const handleTestVkNotification = async () => {
+    setVkNotifyTesting(true);
+    setVkNotifyChatsHint('');
+    try {
+      if (vkCommunityTokenInput.trim() || vkNotifyChatIdsDraft.trim()) {
+        const savedOk = await saveVkNotificationsConfig();
+        if (!savedOk) return;
+      }
+      const res = await fetch('/api/admin/vk-test', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ vkChatIds: vkNotifyChatIdsDraft }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = (await res.json()) as { ok?: boolean; sentTo?: number; error?: string };
+      if (!res.ok || !data.ok) {
+        setVkNotifyChatsHint(data.error || 'Не удалось отправить тестовое сообщение в ВКонтакте');
+        return;
+      }
+      notify(`Тестовое сообщение отправлено в ВКонтакте (${data.sentTo || 1})`);
+    } catch {
+      setVkNotifyChatsHint('Ошибка отправки тестового сообщения в ВКонтакте');
+    } finally {
+      setVkNotifyTesting(false);
+    }
+  };
+
+  // Broadcast (Telegram + MAX) state
+  const [broadcastAudience, setBroadcastAudience] = useState<BroadcastAudiencePayload>({
+    telegramCount: 0,
+    maxCount: 0,
+    totalCount: 0,
+    adminTelegramCount: 0,
+    adminMaxCount: 0,
+    telegramConfigured: false,
+    maxConfigured: false,
+    history: [],
+  });
+  const [broadcastLoading, setBroadcastLoading] = useState(false);
+  const [broadcastText, setBroadcastText] = useState('');
+  const [broadcastImageUrl, setBroadcastImageUrl] = useState('');
+  const [broadcastImageUploading, setBroadcastImageUploading] = useState(false);
+  const [broadcastSendTg, setBroadcastSendTg] = useState(true);
+  const [broadcastSendMax, setBroadcastSendMax] = useState(true);
+  const [broadcastIncludeAdmins, setBroadcastIncludeAdmins] = useState(false);
+  const [broadcastSending, setBroadcastSending] = useState(false);
+  const [broadcastConfirmAll, setBroadcastConfirmAll] = useState(false);
+  const [broadcastStatusNote, setBroadcastStatusNote] = useState('');
+
+  const fetchBroadcastRecipients = useCallback(async (tokenOverride?: string | null) => {
+    const token = tokenOverride !== undefined ? tokenOverride : adminTokenRef.current;
+    setBroadcastLoading(true);
+    try {
+      const res = await fetch('/api/admin/broadcast/recipients', {
+        credentials: 'include',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as BroadcastAudiencePayload;
+      setBroadcastAudience(data);
+    } catch {
+      // Keep current broadcast audience
+    } finally {
+      setBroadcastLoading(false);
+    }
+  }, []);
+
+  const handleUploadBroadcastImage = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBroadcastImageUploading(true);
+    setBroadcastStatusNote('');
+    try {
+      const url = await uploadImageFile(file, adminTokenRef.current);
+      setBroadcastImageUrl(url);
+      notify('Изображение загружено для рассылки');
+    } catch (err) {
+      setBroadcastStatusNote(err instanceof Error ? err.message : 'Ошибка загрузки изображения');
+    } finally {
+      setBroadcastImageUploading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleSendBroadcast = async (mode: 'test' | 'all') => {
+    setBroadcastSending(true);
+    setBroadcastStatusNote('');
+    setBroadcastConfirmAll(false);
+    try {
+      const res = await fetch('/api/admin/broadcast', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          text: broadcastText,
+          imageUrl: broadcastImageUrl,
+          channels: {
+            telegram: broadcastSendTg,
+            max: broadcastSendMax,
+          },
+          mode,
+          includeAdmins: broadcastIncludeAdmins,
+        }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        telegram?: { targeted: number; sent: number; failed: number };
+        max?: { targeted: number; sent: number; failed: number };
+        history?: BroadcastHistoryItem[];
+      };
+      if (!res.ok || !data.ok) {
+        setBroadcastStatusNote(data.error || 'Не удалось выполнить рассылку');
+        return;
+      }
+      if (Array.isArray(data.history)) {
+        setBroadcastAudience((prev) => ({ ...prev, history: data.history! }));
+      }
+      const parts: string[] = [];
+      if (data.telegram && data.telegram.targeted > 0) {
+        parts.push(`Telegram: ${data.telegram.sent} из ${data.telegram.targeted}`);
+      }
+      if (data.max && data.max.targeted > 0) {
+        parts.push(`MAX: ${data.max.sent} из ${data.max.targeted}`);
+      }
+      const summary = parts.length > 0 ? parts.join(' · ') : 'Отправка завершена';
+      const msg =
+        mode === 'test'
+          ? `Тест отправлен администраторам (${summary})`
+          : `Рассылка выполнена (${summary})`;
+      setBroadcastStatusNote(msg);
+      notify(msg);
+      if (mode === 'all') {
+        void fetchBroadcastRecipients(adminTokenRef.current);
+      }
+    } catch {
+      setBroadcastStatusNote('Ошибка соединения при отправке рассылки');
+    } finally {
+      setBroadcastSending(false);
+    }
+  };
+
   const applyStatsPreset = (preset: Exclude<StatsPreset, 'custom'>) => {
     setStatsPreset(preset);
     const range = getPresetRange(preset);
@@ -679,6 +1008,8 @@ export function AdminPanelModal({
           void fetchAdminContest(adminTokenRef.current);
           void fetchAdminVk(adminTokenRef.current);
           void fetchAdminMaxNotifications(adminTokenRef.current);
+          void fetchAdminVkNotifications(adminTokenRef.current);
+          void fetchBroadcastRecipients(adminTokenRef.current);
         }
       })
       .catch(() => {
@@ -699,6 +1030,8 @@ export function AdminPanelModal({
     fetchAdminContest,
     fetchAdminVk,
     fetchAdminMaxNotifications,
+    fetchAdminVkNotifications,
+    fetchBroadcastRecipients,
   ]);
 
   // Keep orders, statistics, contest, and VK feed up to date when viewing active tabs
@@ -714,6 +1047,11 @@ export function AdminPanelModal({
     }
     if (tab === 'settings' && settingsSubTab === 'notifications') {
       void fetchAdminMaxNotifications(adminTokenRef.current);
+      void fetchAdminVkNotifications(adminTokenRef.current);
+      return;
+    }
+    if (tab === 'settings' && settingsSubTab === 'broadcast') {
+      void fetchBroadcastRecipients(adminTokenRef.current);
       return;
     }
     if (tab !== 'orders' && tab !== 'stats') return;
@@ -738,6 +1076,8 @@ export function AdminPanelModal({
     fetchAdminContest,
     fetchAdminVk,
     fetchAdminMaxNotifications,
+    fetchAdminVkNotifications,
+    fetchBroadcastRecipients,
   ]);
 
   // Refresh visit analytics immediately when stats date filter changes
@@ -2866,6 +3206,7 @@ export function AdminPanelModal({
                   { id: 'checkout', label: 'Получение и оплата', icon: CreditCard },
                   { id: 'contacts', label: 'Контакты и акции', icon: Store },
                   { id: 'notifications', label: 'Уведомления', icon: Bell },
+                  { id: 'broadcast', label: 'Рассылка', icon: Send },
                   {
                     id: 'announcement',
                     label: 'Анонс-баннер',
@@ -3648,24 +3989,26 @@ export function AdminPanelModal({
                         onSubmit={async (e) => {
                           e.preventDefault();
                           try {
-                            const savedOk = await saveMaxNotificationsConfig();
-                            if (!savedOk) return;
+                            const maxOk = await saveMaxNotificationsConfig();
+                            if (!maxOk) return;
+                            const vkOk = await saveVkNotificationsConfig();
+                            if (!vkOk) return;
                           } catch {
                             // Settings save still reports any fatal error
                           }
                           await handleSaveSettings(
                             settingsDraft,
-                            'Настройки уведомлений Telegram и MAX сохранены',
+                            'Настройки уведомлений Telegram, MAX и ВКонтакте сохранены',
                           );
                         }}
                         className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-5"
                       >
                         <div>
                           <h3 className="font-display text-xl font-bold text-white">
-                            Уведомления в Telegram и MAX
+                            Уведомления в Telegram, MAX и ВКонтакте
                           </h3>
                           <p className="text-xs sm:text-sm text-white/60 mt-1">
-                            В Telegram — оповещения с кнопками управления. В MAX — только простые уведомления без кнопок и команд.
+                            В Telegram — оповещения с кнопками управления. В MAX и ВКонтакте — только простые уведомления о заказах, отменах и напоминаниях.
                           </p>
                         </div>
 
@@ -3999,6 +4342,173 @@ export function AdminPanelModal({
                             )}
                             <p className="text-[11px] text-white/55 leading-relaxed">
                               Возьмите токен на business.max.ru → Чат-боты → Настройки и вставьте в поле выше. Затем напишите боту в MAX любое сообщение, нажмите «Найти ID из сообщений боту», выберите свой ID и нажмите «Проверить» и «Сохранить уведомления».
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* VK Community Notifications (notification-only) */}
+                        <div className="pt-2 border-t border-white/10 space-y-2.5">
+                          <div>
+                            <h4 className="font-display text-base font-bold text-white">
+                              ВКонтакте (опционально, только уведомления)
+                            </h4>
+                            <p className="text-xs text-white/60 mt-0.5">
+                              Заказы, отмены и напоминания придут вам в личные сообщения от имени вашей группы ВК.
+                            </p>
+                          </div>
+
+                          <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 cursor-pointer">
+                            <div>
+                              <div className="text-sm font-medium text-white">
+                                Уведомлять в ВКонтакте о заказах, отменах и напоминаниях
+                              </div>
+                              <div className="text-xs text-white/60">
+                                Новый заказ, отмена, напоминание о непринятом заказе и за 15 мин. до доставки
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={settingsDraft.vkNotifyNewOrders}
+                              onChange={(e) =>
+                                setSettingsDraft({
+                                  ...settingsDraft,
+                                  vkNotifyNewOrders: e.target.checked,
+                                })
+                              }
+                              className="w-4 h-4 accent-[#FACC15] cursor-pointer shrink-0"
+                            />
+                          </label>
+
+                          <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="block text-sm font-medium text-white">
+                                Ключ доступа сообщества ВК (хранится только на сервере)
+                              </label>
+                              <span className="text-[11px] text-white/60">
+                                {vkCommunityTokenInfo.hasToken
+                                  ? `Подключён (${vkCommunityTokenInfo.maskedToken}${
+                                      vkCommunityTokenInfo.source === 'env'
+                                        ? ', из .env'
+                                        : ', сохранён на сайте'
+                                    })`
+                                  : 'Ключ пока не задан'}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <div className="relative flex-1">
+                                <input
+                                  type={showVkCommunityTokenInput ? 'text' : 'password'}
+                                  value={vkCommunityTokenInput}
+                                  onChange={(e) => setVkCommunityTokenInput(e.target.value)}
+                                  placeholder={
+                                    vkCommunityTokenInfo.hasToken
+                                      ? 'Оставьте пустым, чтобы сохранить текущий ключ'
+                                      : 'Вставьте ключ сообщества ВК (с правом на сообщения)'
+                                  }
+                                  autoComplete="off"
+                                  className="w-full h-10 pl-3 pr-10 rounded-lg border border-white/15 bg-[#171918] text-xs text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowVkCommunityTokenInput((v) => !v)}
+                                  aria-label={
+                                    showVkCommunityTokenInput ? 'Скрыть ключ' : 'Показать ключ'
+                                  }
+                                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-white/55 hover:text-white cursor-pointer"
+                                >
+                                  {showVkCommunityTokenInput ? (
+                                    <EyeOff className="w-4 h-4" />
+                                  ) : (
+                                    <Eye className="w-4 h-4" />
+                                  )}
+                                </button>
+                              </div>
+
+                              {vkCommunityTokenInput.trim() && (
+                                <button
+                                  type="button"
+                                  disabled={vkNotifyTokenSaving || saving}
+                                  onClick={() => void handleSaveVkCommunityTokenOnly()}
+                                  className="px-3.5 h-10 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-xs font-medium text-[#FACC15] hover:bg-[#FACC15]/20 disabled:opacity-50 cursor-pointer shrink-0"
+                                >
+                                  {vkNotifyTokenSaving ? 'Сохранение...' : 'Сохранить ключ'}
+                                </button>
+                              )}
+
+                              {vkCommunityTokenInfo.source === 'saved' && (
+                                <button
+                                  type="button"
+                                  disabled={vkNotifyTokenSaving || saving}
+                                  onClick={() => void handleClearVkCommunityToken()}
+                                  className="px-3.5 h-10 rounded-lg border border-red-500/35 bg-red-500/10 text-xs font-medium text-red-300 hover:bg-red-500 hover:text-white disabled:opacity-50 cursor-pointer shrink-0"
+                                >
+                                  Удалить ключ
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="block text-sm font-medium text-white">
+                                ID получателей в ВКонтакте (через запятую)
+                              </label>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={vkNotifyChatsLoading}
+                                  onClick={() => void handleFindVkChats()}
+                                  className="px-3 h-8 rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white/85 hover:border-[#FACC15]/60 hover:text-[#FACC15] disabled:opacity-50 cursor-pointer"
+                                >
+                                  {vkNotifyChatsLoading ? 'Поиск...' : 'Найти ID из сообщений группе'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={vkNotifyTesting}
+                                  onClick={() => void handleTestVkNotification()}
+                                  className="px-3 h-8 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-xs font-medium text-[#FACC15] hover:bg-[#FACC15]/20 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {vkNotifyTesting ? 'Отправка...' : 'Проверить'}
+                                </button>
+                              </div>
+                            </div>
+                            <input
+                              type="text"
+                              value={vkNotifyChatIdsDraft}
+                              onChange={(e) => setVkNotifyChatIdsDraft(e.target.value)}
+                              placeholder="Например: 123456789"
+                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#171918] text-xs font-mono text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                            />
+                            {vkDiscoveredChats.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 pt-1">
+                                {vkDiscoveredChats.map((item) => (
+                                  <button
+                                    key={item.id}
+                                    type="button"
+                                    onClick={() => {
+                                      const existing = vkNotifyChatIdsDraft
+                                        .split(/[\s,;]+/)
+                                        .map((s) => s.trim())
+                                        .filter(Boolean);
+                                      if (!existing.includes(item.id)) {
+                                        setVkNotifyChatIdsDraft([...existing, item.id].join(', '));
+                                      }
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-[11px] text-[#FACC15] hover:bg-[#FACC15]/20 cursor-pointer"
+                                  >
+                                    + {item.label} ({item.id})
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            {vkNotifyChatsHint && (
+                              <p className="text-[11px] text-amber-300/90 leading-relaxed">
+                                {vkNotifyChatsHint}
+                              </p>
+                            )}
+                            <p className="text-[11px] text-white/55 leading-relaxed">
+                              В группе ВК откройте Управление → Сообщения (включите) и Работа с API → Ключи доступа → Создать ключ (галочка «Доступ к сообщениям сообщества»). Вставьте ключ выше, напишите своей группе в ВК любое сообщение, нажмите «Найти ID из сообщений группе», выберите себя и нажмите «Проверить».
                             </p>
                           </div>
                         </div>
@@ -5045,6 +5555,293 @@ export function AdminPanelModal({
                       Не удалось загрузить настройки ВКонтакте.
                     </div>
                   )}
+                      </div>
+                    )}
+
+                    {/* Sub-tab 9: Рассылка в Telegram и MAX */}
+                    {settingsSubTab === 'broadcast' && (
+                      <div className="space-y-4">
+                        <div className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-5">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div>
+                              <h3 className="font-display text-xl font-bold text-white">
+                                Рассылка пользователям Telegram и MAX
+                              </h3>
+                              <p className="text-xs sm:text-sm text-white/60 mt-1">
+                                Отправляйте акции, новинки и объявления клиентам в оба мессенджера с текстом и картинкой.
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={broadcastLoading}
+                              onClick={() => void fetchBroadcastRecipients(adminTokenRef.current)}
+                              className="inline-flex items-center gap-1.5 px-3 h-9 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white/85 hover:border-[#FACC15]/50 hover:text-[#FACC15] disabled:opacity-50 cursor-pointer"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${broadcastLoading ? 'animate-spin' : ''}`} />
+                              <span>Обновить базу</span>
+                            </button>
+                          </div>
+
+                          {/* Audience stats */}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 flex items-center justify-between gap-3">
+                              <div>
+                                <div className="text-xs text-white/60">Получатели в Telegram</div>
+                                <div className="text-xl font-bold text-white mt-0.5 tabular-nums">
+                                  {broadcastAudience.telegramCount}
+                                </div>
+                                <div className="text-[11px] text-white/45 mt-0.5">
+                                  {broadcastAudience.telegramConfigured
+                                    ? `Админов для теста: ${broadcastAudience.adminTelegramCount}`
+                                    : 'Бот Telegram не настроен'}
+                                </div>
+                              </div>
+                              <label className="flex items-center gap-2 text-xs font-medium text-white cursor-pointer select-none px-2.5 py-1.5 rounded-lg border border-white/10 bg-[#171918]">
+                                <input
+                                  type="checkbox"
+                                  checked={broadcastSendTg}
+                                  onChange={(e) => setBroadcastSendTg(e.target.checked)}
+                                  className="w-4 h-4 accent-[#FACC15] cursor-pointer"
+                                />
+                                <span>Отправлять</span>
+                              </label>
+                            </div>
+
+                            <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 flex items-center justify-between gap-3">
+                              <div>
+                                <div className="text-xs text-white/60">Получатели в MAX</div>
+                                <div className="text-xl font-bold text-white mt-0.5 tabular-nums">
+                                  {broadcastAudience.maxCount}
+                                </div>
+                                <div className="text-[11px] text-white/45 mt-0.5">
+                                  {broadcastAudience.maxConfigured
+                                    ? `Админов для теста: ${broadcastAudience.adminMaxCount}`
+                                    : 'Добавьте токен MAX во вкладке «Уведомления»'}
+                                </div>
+                              </div>
+                              <label className="flex items-center gap-2 text-xs font-medium text-white cursor-pointer select-none px-2.5 py-1.5 rounded-lg border border-white/10 bg-[#171918]">
+                                <input
+                                  type="checkbox"
+                                  checked={broadcastSendMax}
+                                  onChange={(e) => setBroadcastSendMax(e.target.checked)}
+                                  className="w-4 h-4 accent-[#FACC15] cursor-pointer"
+                                />
+                                <span>Отправлять</span>
+                              </label>
+                            </div>
+                          </div>
+
+                          {/* Message text */}
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="text-xs font-medium text-white/80">
+                                Текст сообщения
+                              </label>
+                              <span className="text-[11px] text-white/45 tabular-nums">
+                                {broadcastText.length} симв.
+                              </span>
+                            </div>
+                            <textarea
+                              rows={5}
+                              value={broadcastText}
+                              onChange={(e) => setBroadcastText(e.target.value)}
+                              placeholder="Например: 🔥 В эти выходные скидка 15% на свежие пельмени и шашлык! Оформляйте заказ на edaknd.ru"
+                              className="w-full p-3 rounded-xl border border-white/15 bg-[#0C0D0D] text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15] resize-y"
+                            />
+                          </div>
+
+                          {/* Image attachment */}
+                          <div className="p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="text-xs font-medium text-white/85">
+                                Изображение (необязательно)
+                              </label>
+                              <div className="flex items-center gap-2">
+                                <label className="inline-flex items-center gap-1.5 px-3 h-8 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-xs font-medium text-[#FACC15] hover:bg-[#FACC15]/20 cursor-pointer">
+                                  <Upload className="w-3.5 h-3.5" />
+                                  <span>{broadcastImageUploading ? 'Загрузка...' : 'Загрузить фото'}</span>
+                                  <input
+                                    type="file"
+                                    accept="image/png,image/jpeg,image/webp,image/gif"
+                                    disabled={broadcastImageUploading}
+                                    onChange={(e) => void handleUploadBroadcastImage(e)}
+                                    className="sr-only"
+                                  />
+                                </label>
+                                {broadcastImageUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setBroadcastImageUrl('')}
+                                    className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg border border-red-500/35 bg-red-500/10 text-xs text-red-300 hover:bg-red-500 hover:text-white cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Убрать</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <input
+                              type="text"
+                              value={broadcastImageUrl}
+                              onChange={(e) => setBroadcastImageUrl(e.target.value)}
+                              placeholder="Или вставьте https:// ссылку на картинку"
+                              className="w-full h-9 px-3 rounded-lg border border-white/15 bg-[#171918] text-xs text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                            />
+
+                            {broadcastImageUrl.trim() && (
+                              <div className="pt-1">
+                                <ResilientImage
+                                  src={broadcastImageUrl.trim()}
+                                  alt="Предпросмотр картинки для рассылки"
+                                  className="max-h-52 rounded-xl border border-white/15 object-contain bg-[#171918]"
+                                />
+                              </div>
+                            )}
+                          </div>
+
+                          <label className="flex items-center gap-2.5 text-xs text-white/80 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={broadcastIncludeAdmins}
+                              onChange={(e) => setBroadcastIncludeAdmins(e.target.checked)}
+                              className="w-4 h-4 accent-[#FACC15]"
+                            />
+                            <span>Также отправить копию в чаты администраторов при общей рассылке</span>
+                          </label>
+
+                          {broadcastStatusNote && (
+                            <div className="p-3 rounded-xl border border-[#FACC15]/35 bg-[#FACC15]/10 text-xs text-[#FACC15]">
+                              {broadcastStatusNote}
+                            </div>
+                          )}
+
+                          {/* Action buttons */}
+                          {!broadcastConfirmAll ? (
+                            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                              <button
+                                type="button"
+                                disabled={
+                                  broadcastSending ||
+                                  broadcastImageUploading ||
+                                  (!broadcastText.trim() && !broadcastImageUrl.trim()) ||
+                                  (!broadcastSendTg && !broadcastSendMax)
+                                }
+                                onClick={() => void handleSendBroadcast('test')}
+                                className="inline-flex items-center gap-2 px-4 h-10 rounded-xl border border-white/15 bg-[#0C0D0D] text-xs font-semibold text-white hover:border-[#FACC15]/60 hover:text-[#FACC15] disabled:opacity-45 cursor-pointer"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                <span>{broadcastSending ? 'Отправка...' : 'Тест себе (админам)'}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={
+                                  broadcastSending ||
+                                  broadcastImageUploading ||
+                                  (!broadcastText.trim() && !broadcastImageUrl.trim()) ||
+                                  (!broadcastSendTg && !broadcastSendMax)
+                                }
+                                onClick={() => setBroadcastConfirmAll(true)}
+                                className="inline-flex items-center gap-2 px-5 h-10 rounded-xl bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-45 cursor-pointer"
+                              >
+                                <Megaphone className="w-4 h-4" />
+                                <span>
+                                  Отправить клиентам (
+                                  {(broadcastSendTg ? broadcastAudience.telegramCount : 0) +
+                                    (broadcastSendMax ? broadcastAudience.maxCount : 0)}
+                                  )
+                                </span>
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="p-3.5 rounded-xl border border-amber-400/40 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3">
+                              <div className="text-xs text-amber-200 leading-relaxed">
+                                Подтвердите массовую отправку:{' '}
+                                {broadcastSendTg ? `Telegram (${broadcastAudience.telegramCount})` : ''}
+                                {broadcastSendTg && broadcastSendMax ? ' и ' : ''}
+                                {broadcastSendMax ? `MAX (${broadcastAudience.maxCount})` : ''}.
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={broadcastSending}
+                                  onClick={() => setBroadcastConfirmAll(false)}
+                                  className="px-3.5 h-9 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs text-white/80 hover:text-white cursor-pointer"
+                                >
+                                  Отмена
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={broadcastSending}
+                                  onClick={() => void handleSendBroadcast('all')}
+                                  className="px-4 h-9 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-xs font-bold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                                >
+                                  {broadcastSending ? 'Отправка...' : 'Да, отправить всем'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Recent broadcasts history */}
+                        {broadcastAudience.history.length > 0 && (
+                          <div className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-3">
+                            <h4 className="text-sm font-semibold text-white">
+                              Последние рассылки
+                            </h4>
+                            <div className="space-y-2.5">
+                              {broadcastAudience.history.map((item) => (
+                                <div
+                                  key={item.id}
+                                  className="p-3 rounded-xl bg-[#0C0D0D] border border-white/10 flex items-start gap-3 text-xs"
+                                >
+                                  {item.imageUrl && (
+                                    <ResilientImage
+                                      src={item.imageUrl}
+                                      alt=""
+                                      className="w-12 h-12 rounded-lg object-cover border border-white/10 shrink-0"
+                                    />
+                                  )}
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-white/55 tabular-nums">
+                                      <span>
+                                        {new Intl.DateTimeFormat('ru-RU', {
+                                          day: 'numeric',
+                                          month: 'short',
+                                          hour: '2-digit',
+                                          minute: '2-digit',
+                                        }).format(new Date(item.createdAt))}
+                                      </span>
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded font-semibold ${
+                                          item.isTest
+                                            ? 'bg-white/10 text-white/75'
+                                            : 'bg-[#FACC15]/15 text-[#FACC15]'
+                                        }`}
+                                      >
+                                        {item.isTest ? 'Тест' : 'Рассылка'}
+                                      </span>
+                                      {item.channels.telegram && (
+                                        <span>
+                                          TG: {item.telegramSent}/{item.telegramTargeted}
+                                        </span>
+                                      )}
+                                      {item.channels.max && (
+                                        <span>
+                                          MAX: {item.maxSent}/{item.maxTargeted}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-white/85 line-clamp-2 leading-relaxed">
+                                      {item.text || '(Только изображение)'}
+                                    </p>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

@@ -213,6 +213,7 @@ export interface StoreSettings {
   maxNotifyStatusChanges: boolean;
   maxReminderMinutes: number;
   deliveryReminderEnabled: boolean;
+  vkNotifyNewOrders: boolean;
 
   // Анонс-баннер
   announcementEnabled: boolean;
@@ -468,6 +469,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   maxNotifyStatusChanges: true,
   maxReminderMinutes: 10,
   deliveryReminderEnabled: true,
+  vkNotifyNewOrders: true,
 
   announcementEnabled: false,
   announcementText: '🔥 Горячие пельмени, бургеры, хот-доги и шаурма с доставкой в Кандалакше!',
@@ -600,6 +602,7 @@ export function normalizeStoreSettings(raw?: Partial<StoreSettings> | null): Sto
         ? Math.max(0, Math.min(120, Math.round(r.maxReminderMinutes)))
         : DEFAULT_STORE_SETTINGS.maxReminderMinutes,
     deliveryReminderEnabled: r.deliveryReminderEnabled !== false,
+    vkNotifyNewOrders: r.vkNotifyNewOrders !== false,
 
     announcementEnabled: r.announcementEnabled === true,
     announcementText:
