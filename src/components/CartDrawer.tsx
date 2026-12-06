@@ -351,13 +351,25 @@ export function CartDrawer({
       mskTime.isAfterCutoff,
   );
 
+  const prevDeliveryTypeRef = useRef<'delivery' | 'pickup'>(deliveryType);
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      prevDeliveryTypeRef.current = deliveryType;
+      return;
+    }
+    const switchedToPickup =
+      prevDeliveryTypeRef.current !== 'pickup' && deliveryType === 'pickup';
+    prevDeliveryTypeRef.current = deliveryType;
+
     const currentDay = days.find((d) => d.value === deliveryDate);
-    if (!currentDay || currentDay.disabled) {
+    if (
+      !currentDay ||
+      currentDay.disabled ||
+      (switchedToPickup && todayDayObj?.isSunday && !todayDayObj.disabled)
+    ) {
       setDeliveryDate(firstAvailableDay.value);
     }
-  }, [isOpen, deliveryType, days, deliveryDate, firstAvailableDay.value]);
+  }, [isOpen, deliveryType, days, deliveryDate, firstAvailableDay.value, todayDayObj]);
 
   if (!isOpen) return null;
 
@@ -407,7 +419,7 @@ export function CartDrawer({
     const selectedDayObj = days.find((d) => d.value === deliveryDate) || days[0];
     if (deliveryType === 'delivery' && selectedDayObj.isSunday && !cfg.sundayDeliveryEnabled) {
       setFormError(
-        'По воскресеньям доставка не осуществляется (выходной). Пожалуйста, выберите доставку на понедельник или другой рабочий день!',
+        'По воскресеньям доставка не осуществляется (выходной). Выберите доставку на понедельник или переключитесь на «Самовывоз» — в воскресенье самовывоз работает!',
       );
       return;
     }
@@ -990,11 +1002,25 @@ export function CartDrawer({
                   {!isPickup && !cfg.sundayDeliveryEnabled && todayIsSunday && (
                     <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs text-amber-200 leading-relaxed flex items-start gap-2.5">
                       <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                      <div>
-                        <div className="font-semibold text-amber-300">Сегодня воскресенье — доставки нет</div>
-                        <div className="text-[11px] text-amber-200/90 mt-0.5">
-                          По воскресеньям курьерская служба не работает. Пожалуйста, выберите доставку на понедельник или другой рабочий день ({cfg.deliveryHoursLabel}).
+                      <div className="space-y-2">
+                        <div>
+                          <div className="font-semibold text-amber-300">Сегодня воскресенье — курьерской доставки нет</div>
+                          <div className="text-[11px] text-amber-200/90 mt-0.5">
+                            Доставка работает Пн–Сб, а <strong className="text-white">самовывоз в воскресенье работает</strong> ({cfg.workStartTime}–{cfg.workEndTime}). Выберите доставку на понедельник или заберите заказ сегодня самовывозом.
+                          </div>
                         </div>
+                        {cfg.allowPickup && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeliveryType('pickup');
+                              setFormError('');
+                            }}
+                            className="inline-flex items-center px-3 py-1.5 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-[11px] font-semibold hover:bg-[#EAB308] transition-colors cursor-pointer"
+                          >
+                            Оформить самовывоз на сегодня
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -1002,18 +1028,32 @@ export function CartDrawer({
                   {!isPickup && !todayIsSunday && isSaturdayAfterCutoff && (
                     <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs text-amber-200 leading-relaxed flex items-start gap-2.5">
                       <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                      <div>
-                        <div className="font-semibold text-amber-300">Приём заказов на сегодня завершён</div>
-                        <div className="text-[11px] text-amber-200/90 mt-0.5">
-                          В воскресенье доставки нет (выходной). Ближайшая доступная доставка — в <strong>понедельник</strong> ({cfg.workStartTime}–{cfg.workEndTime}).
+                      <div className="space-y-2">
+                        <div>
+                          <div className="font-semibold text-amber-300">Приём заказов на сегодня завершён</div>
+                          <div className="text-[11px] text-amber-200/90 mt-0.5">
+                            В воскресенье доставки нет (выходной), ближайшая доставка — в <strong>понедельник</strong> ({cfg.workStartTime}–{cfg.workEndTime}). Зато завтра в воскресенье работает <strong className="text-white">самовывоз</strong>.
+                          </div>
                         </div>
+                        {cfg.allowPickup && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeliveryType('pickup');
+                              setFormError('');
+                            }}
+                            className="inline-flex items-center px-3 py-1.5 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-[11px] font-semibold hover:bg-[#EAB308] transition-colors cursor-pointer"
+                          >
+                            Выбрать самовывоз на воскресенье
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
 
-                  {mskTime.isAfterCutoff && !todayIsSunday && !isSaturdayAfterCutoff && (
+                  {mskTime.isAfterCutoff && !todayIsSunday && (isPickup || !isSaturdayAfterCutoff) && (
                     <div className="p-2.5 rounded-lg bg-[#FACC15]/10 border border-[#FACC15]/35 text-[11px] text-[#FACC15] leading-relaxed">
-                      После {cfg.orderCutoffTime} МСК приём заказов на сегодня завершён — выберите дату на завтра или другой рабочий день.
+                      После {cfg.orderCutoffTime} МСК приём заказов на сегодня завершён — выберите дату на завтра или другой день.
                     </div>
                   )}
 
@@ -1029,7 +1069,7 @@ export function CartDrawer({
                             if (day.disabled) {
                               if (day.isSunday && !isPickup && !cfg.sundayDeliveryEnabled) {
                                 setFormError(
-                                  'По воскресеньям доставка не осуществляется (выходной). Пожалуйста, выберите доставку на понедельник или другой рабочий день!',
+                                  'По воскресеньям доставка не осуществляется (выходной). Выберите доставку на понедельник или переключитесь на «Самовывоз» — в воскресенье самовывоз работает!',
                                 );
                               } else if (day.isToday && mskTime.isAfterCutoff) {
                                 setFormError(
@@ -1068,12 +1108,14 @@ export function CartDrawer({
                     })}
                   </div>
 
-                  {!isPickup && (
-                    <div className="text-[11px] text-white/55 flex items-center gap-1.5 pt-0.5">
-                      <Clock className="w-3.5 h-3.5 text-[#FACC15] shrink-0" />
-                      <span>График доставки: {cfg.deliveryHoursLabel}</span>
-                    </div>
-                  )}
+                  <div className="text-[11px] text-white/55 flex items-center gap-1.5 pt-0.5">
+                    <Clock className="w-3.5 h-3.5 text-[#FACC15] shrink-0" />
+                    <span>
+                      {isPickup
+                        ? `График самовывоза: ${cfg.workHoursLabel} (включая воскресенье)`
+                        : `График доставки: ${cfg.deliveryHoursLabel}`}
+                    </span>
+                  </div>
                 </div>
 
                 {/* Delivery Time Slot */}

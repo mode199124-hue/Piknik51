@@ -170,8 +170,16 @@ export function DeliverySection({ settings }: DeliverySectionProps) {
 
                 {activeOption.id === 'city' && !cfg.sundayDeliveryEnabled && (
                   <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200/90 leading-relaxed">
-                    <strong>Важно:</strong> в воскресенье курьерская доставка не работает. Заказы,
-                    оформленные в воскресенье, доставляются в понедельник.
+                    <strong>Важно:</strong> в воскресенье курьерская доставка не работает — заказы на
+                    доставку доставляются с понедельника. Самовывоз из магазинов в воскресенье
+                    работает в обычном режиме.
+                  </div>
+                )}
+
+                {activeOption.id === 'pickup' && (
+                  <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-200/90 leading-relaxed">
+                    <strong>Работаем без выходных:</strong> самовывоз доступен ежедневно, включая
+                    воскресенье ({cfg.workHoursLabel}).
                   </div>
                 )}
 
