@@ -473,6 +473,8 @@ export function AdminPanelModal({
   const saveMaxNotificationsConfig = async (opts?: {
     clearToken?: boolean;
     successMsg?: string;
+    chatIdsOverride?: string;
+    omitChatIds?: boolean;
   }): Promise<boolean> => {
     const trimmedToken = maxTokenInput.trim();
     const res = await fetch('/api/admin/max-notifications', {
@@ -480,7 +482,9 @@ export function AdminPanelModal({
       credentials: 'include',
       headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
-        maxChatIds: maxChatIdsDraft,
+        ...(!opts?.omitChatIds
+          ? { maxChatIds: opts?.chatIdsOverride !== undefined ? opts.chatIdsOverride : maxChatIdsDraft }
+          : {}),
         ...(trimmedToken && !opts?.clearToken ? { maxBotToken: trimmedToken } : {}),
         ...(opts?.clearToken ? { clearToken: true } : {}),
       }),
@@ -516,7 +520,10 @@ export function AdminPanelModal({
     setMaxTokenSaving(true);
     setMaxChatsHint('');
     try {
-      await saveMaxNotificationsConfig({ successMsg: 'Токен бота MAX сохранён' });
+      await saveMaxNotificationsConfig({
+        omitChatIds: true,
+        successMsg: 'Токен бота MAX сохранён',
+      });
     } catch (err) {
       setMaxChatsHint(err instanceof Error ? err.message : 'Не удалось сохранить токен MAX');
     } finally {
@@ -530,6 +537,7 @@ export function AdminPanelModal({
     try {
       await saveMaxNotificationsConfig({
         clearToken: true,
+        omitChatIds: true,
         successMsg: 'Сохранённый токен MAX удалён',
       });
     } catch (err) {
@@ -659,6 +667,8 @@ export function AdminPanelModal({
   const saveVkNotificationsConfig = async (opts?: {
     clearToken?: boolean;
     successMsg?: string;
+    chatIdsOverride?: string;
+    omitChatIds?: boolean;
   }): Promise<boolean> => {
     const trimmedToken = vkCommunityTokenInput.trim();
     const res = await fetch('/api/admin/vk-notifications', {
@@ -666,7 +676,12 @@ export function AdminPanelModal({
       credentials: 'include',
       headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
-        vkChatIds: vkNotifyChatIdsDraft,
+        ...(!opts?.omitChatIds
+          ? {
+              vkChatIds:
+                opts?.chatIdsOverride !== undefined ? opts.chatIdsOverride : vkNotifyChatIdsDraft,
+            }
+          : {}),
         ...(trimmedToken && !opts?.clearToken ? { vkCommunityToken: trimmedToken } : {}),
         ...(opts?.clearToken ? { clearToken: true } : {}),
       }),
@@ -702,7 +717,10 @@ export function AdminPanelModal({
     setVkNotifyTokenSaving(true);
     setVkNotifyChatsHint('');
     try {
-      await saveVkNotificationsConfig({ successMsg: 'Ключ сообщества ВК сохранён' });
+      await saveVkNotificationsConfig({
+        omitChatIds: true,
+        successMsg: 'Ключ сообщества ВК сохранён',
+      });
     } catch (err) {
       setVkNotifyChatsHint(err instanceof Error ? err.message : 'Не удалось сохранить ключ ВК');
     } finally {
@@ -716,6 +734,7 @@ export function AdminPanelModal({
     try {
       await saveVkNotificationsConfig({
         clearToken: true,
+        omitChatIds: true,
         successMsg: 'Сохранённый ключ сообщества ВК удалён',
       });
     } catch (err) {
@@ -4335,7 +4354,12 @@ export function AdminPanelModal({
                                         .map((s) => s.trim())
                                         .filter(Boolean);
                                       if (!existing.includes(item.id)) {
-                                        setMaxChatIdsDraft([...existing, item.id].join(', '));
+                                        const updated = [...existing, item.id].join(', ');
+                                        setMaxChatIdsDraft(updated);
+                                        void saveMaxNotificationsConfig({
+                                          chatIdsOverride: updated,
+                                          successMsg: 'ID получателя MAX сохранён',
+                                        }).catch(() => {});
                                       }
                                     }}
                                     className="px-2.5 py-1 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-[11px] text-[#FACC15] hover:bg-[#FACC15]/20 cursor-pointer"
@@ -4502,7 +4526,12 @@ export function AdminPanelModal({
                                         .map((s) => s.trim())
                                         .filter(Boolean);
                                       if (!existing.includes(item.id)) {
-                                        setVkNotifyChatIdsDraft([...existing, item.id].join(', '));
+                                        const updated = [...existing, item.id].join(', ');
+                                        setVkNotifyChatIdsDraft(updated);
+                                        void saveVkNotificationsConfig({
+                                          chatIdsOverride: updated,
+                                          successMsg: 'ID получателя ВК сохранён',
+                                        }).catch(() => {});
                                       }
                                     }}
                                     className="px-2.5 py-1 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-[11px] text-[#FACC15] hover:bg-[#FACC15]/20 cursor-pointer"

@@ -161,7 +161,14 @@ if (liveStore) {
     liveStore.products,
   );
 
+  const {
+    visitAnalytics: _legacyVisitAnalytics,
+    activityEvents: _legacyActivityEvents,
+    ...restLiveStore
+  } = liveStore;
+
   const mergedStore = {
+    ...restLiveStore,
     categories: mergedCategories,
     products: mergedProducts,
     orders: Array.isArray(liveStore.orders) ? liveStore.orders : [],
