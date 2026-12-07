@@ -3903,113 +3903,197 @@ export function AdminPanelModal({
 
                     {/* Sub-tab 4: Контакты и акции */}
                     {settingsSubTab === 'contacts' && (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          void handleSaveSettings(
-                            settingsDraft,
-                            'Контакты и промо-блок обновлены',
-                          );
-                        }}
-                        className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-4"
-                      >
-                        <div>
-                          <h3 className="font-display text-xl font-bold text-white">
-                            Контакты и акции
-                          </h3>
-                          <p className="text-xs sm:text-sm text-white/60 mt-1">
-                            Телефон, группа ВКонтакте и партнёрская ссылка обновляются в шапке, подвале и уведомлениях клиентам.
-                          </p>
-                        </div>
+                      <div className="space-y-4">
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleSaveSettings(
+                              settingsDraft,
+                              'Контакты и промо-блок обновлены',
+                            );
+                          }}
+                          className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-4"
+                        >
+                          <div>
+                            <h3 className="font-display text-xl font-bold text-white">
+                              Контакты и акции
+                            </h3>
+                            <p className="text-xs sm:text-sm text-white/60 mt-1">
+                              Телефон, группа ВКонтакте и партнёрская ссылка обновляются в шапке, подвале и уведомлениях клиентам.
+                            </p>
+                          </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                          <div>
-                            <label className="block text-xs font-medium text-white/75 mb-1.5">
-                              Контактный телефон
-                            </label>
-                            <input
-                              type="text"
-                              value={settingsDraft.phone}
-                              onChange={(e) =>
-                                setSettingsDraft({ ...settingsDraft, phone: e.target.value })
-                              }
-                              placeholder="+7 (911) 063-47-85"
-                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
-                            />
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                Контактный телефон
+                              </label>
+                              <input
+                                type="text"
+                                value={settingsDraft.phone}
+                                onChange={(e) =>
+                                  setSettingsDraft({ ...settingsDraft, phone: e.target.value })
+                                }
+                                placeholder="+7 (911) 063-47-85"
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                Ссылка на группу ВКонтакте
+                              </label>
+                              <input
+                                type="url"
+                                value={settingsDraft.vkUrl}
+                                onChange={(e) =>
+                                  setSettingsDraft({ ...settingsDraft, vkUrl: e.target.value })
+                                }
+                                placeholder="https://vk.com/piknik_knd"
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                Название партнёрской кнопки в шапке
+                              </label>
+                              <input
+                                type="text"
+                                value={settingsDraft.partnerLinkLabel}
+                                onChange={(e) =>
+                                  setSettingsDraft({
+                                    ...settingsDraft,
+                                    partnerLinkLabel: e.target.value,
+                                  })
+                                }
+                                placeholder="Хот-доги, шаверма"
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-medium text-white/75 mb-1.5">
+                                URL партнёрского сайта
+                              </label>
+                              <input
+                                type="url"
+                                value={settingsDraft.partnerUrl}
+                                onChange={(e) =>
+                                  setSettingsDraft({ ...settingsDraft, partnerUrl: e.target.value })
+                                }
+                                placeholder="https://edaknd.ru"
+                                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
                           </div>
-                          <div>
-                            <label className="block text-xs font-medium text-white/75 mb-1.5">
-                              Ссылка на группу ВКонтакте
-                            </label>
-                            <input
-                              type="url"
-                              value={settingsDraft.vkUrl}
-                              onChange={(e) =>
-                                setSettingsDraft({ ...settingsDraft, vkUrl: e.target.value })
-                              }
-                              placeholder="https://vk.com/piknik_knd"
-                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-xs font-medium text-white/75 mb-1.5">
-                              Название партнёрской кнопки в шапке
-                            </label>
-                            <input
-                              type="text"
-                              value={settingsDraft.partnerLinkLabel}
-                              onChange={(e) =>
-                                setSettingsDraft({
-                                  ...settingsDraft,
-                                  partnerLinkLabel: e.target.value,
-                                })
-                              }
-                              placeholder="Хот-доги, шаверма"
-                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-xs font-medium text-white/75 mb-1.5">
-                              URL партнёрского сайта
-                            </label>
-                            <input
-                              type="url"
-                              value={settingsDraft.partnerUrl}
-                              onChange={(e) =>
-                                setSettingsDraft({ ...settingsDraft, partnerUrl: e.target.value })
-                              }
-                              placeholder="https://edaknd.ru"
-                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
-                            />
-                          </div>
-                        </div>
 
-                        <div>
-                          <label className="block text-xs font-medium text-white/75 mb-1.5">
-                            Промо-заметка в блоке доставки и корзине (необязательно)
-                          </label>
-                          <textarea
-                            rows={2}
-                            value={settingsDraft.promoNote}
-                            onChange={(e) =>
-                              setSettingsDraft({ ...settingsDraft, promoNote: e.target.value })
-                            }
-                            placeholder="Например: При заказе от 2 500 ₽ морс в подарок!"
-                            className="w-full p-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
-                          />
-                        </div>
+                          <div>
+                            <label className="block text-xs font-medium text-white/75 mb-1.5">
+                              Промо-заметка в блоке доставки и корзине (необязательно)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={settingsDraft.promoNote}
+                              onChange={(e) =>
+                                setSettingsDraft({ ...settingsDraft, promoNote: e.target.value })
+                              }
+                              placeholder="Например: При заказе от 2 500 ₽ морс в подарок!"
+                              className="w-full p-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
 
-                        <div className="flex justify-end">
-                          <button
-                            type="submit"
-                            disabled={saving}
-                            className="inline-flex items-center gap-2 px-5 h-10 rounded-xl bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
-                          >
-                            <Check className="w-4 h-4" />
-                            <span>{saving ? 'Сохранение...' : 'Сохранить контакты'}</span>
-                          </button>
+                          <div className="flex justify-end">
+                            <button
+                              type="submit"
+                              disabled={saving}
+                              className="inline-flex items-center gap-2 px-5 h-10 rounded-xl bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+                            >
+                              <Check className="w-4 h-4" />
+                              <span>{saving ? 'Сохранение...' : 'Сохранить контакты'}</span>
+                            </button>
+                          </div>
+                        </form>
+
+                        <div className="border border-white/15 rounded-2xl p-4 sm:p-5 bg-[#171918] space-y-3">
+                          <div>
+                            <h3 className="font-display text-lg font-bold text-white">
+                              YML-фид каталога для Яндекса
+                            </h3>
+                            <p className="text-xs sm:text-sm text-white/60 mt-1">
+                              Автоматически формируется из актуальных товаров, цен, категорий и фото. Вставьте ссылку в Яндекс Бизнес («Товары и услуги» → загрузить по ссылке YML), Яндекс Вебмастер или Директ.
+                            </p>
+                          </div>
+
+                          {(() => {
+                            const origin =
+                              typeof window !== 'undefined' ? window.location.origin : '';
+                            const fullFeedUrl = `${origin}/yml.xml`;
+                            const inStockFeedUrl = `${origin}/yml.xml?inStockOnly=1`;
+                            return (
+                              <div className="space-y-2.5">
+                                <div className="p-3 rounded-xl bg-[#0C0D0D] border border-white/10 flex flex-col sm:flex-row sm:items-center gap-2.5 justify-between">
+                                  <div className="min-w-0">
+                                    <div className="text-[11px] text-white/55">
+                                      Основная ссылка (все товары с ценой &gt; 0)
+                                    </div>
+                                    <div className="text-xs font-mono text-[#FACC15] truncate mt-0.5">
+                                      {fullFeedUrl}
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        void navigator.clipboard
+                                          ?.writeText(fullFeedUrl)
+                                          .then(() => notify('Ссылка на YML-фид скопирована'))
+                                          .catch(() => {});
+                                      }}
+                                      className="inline-flex items-center gap-1.5 px-3 h-9 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-xs font-semibold hover:bg-[#EAB308] cursor-pointer"
+                                    >
+                                      <Copy className="w-3.5 h-3.5" />
+                                      <span>Скопировать</span>
+                                    </button>
+                                    <a
+                                      href="/yml.xml"
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1.5 px-3 h-9 rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white hover:border-[#FACC15]/60 hover:text-[#FACC15]"
+                                    >
+                                      <ExternalLink className="w-3.5 h-3.5" />
+                                      <span>Открыть</span>
+                                    </a>
+                                  </div>
+                                </div>
+
+                                <div className="p-3 rounded-xl bg-[#0C0D0D] border border-white/10 flex flex-col sm:flex-row sm:items-center gap-2.5 justify-between">
+                                  <div className="min-w-0">
+                                    <div className="text-[11px] text-white/55">
+                                      Только товары в наличии
+                                    </div>
+                                    <div className="text-xs font-mono text-white/80 truncate mt-0.5">
+                                      {inStockFeedUrl}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void navigator.clipboard
+                                        ?.writeText(inStockFeedUrl)
+                                        .then(() =>
+                                          notify('Ссылка на YML-фид (в наличии) скопирована'),
+                                        )
+                                        .catch(() => {});
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-3 h-9 rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white hover:border-[#FACC15]/60 hover:text-[#FACC15] cursor-pointer shrink-0"
+                                  >
+                                    <Copy className="w-3.5 h-3.5" />
+                                    <span>Скопировать</span>
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })()}
                         </div>
-                      </form>
+                      </div>
                     )}
 
                     {/* Sub-tab 5: Уведомления и Telegram-бот */}

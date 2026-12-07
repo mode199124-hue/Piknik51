@@ -366,6 +366,21 @@ export default function App() {
     };
   }, []);
 
+  const productDeepLinkHandledRef = useRef(false);
+  useEffect(() => {
+    if (productDeepLinkHandledRef.current || products.length === 0) return;
+    const productParam = new URLSearchParams(window.location.search).get('product')?.trim();
+    if (!productParam) {
+      productDeepLinkHandledRef.current = true;
+      return;
+    }
+    const matched = products.find((p) => p.id === productParam);
+    productDeepLinkHandledRef.current = true;
+    if (matched) {
+      setSelectedProduct(matched);
+    }
+  }, [products]);
+
   useEffect(() => {
     try {
       localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(cartItems));

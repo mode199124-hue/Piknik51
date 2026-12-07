@@ -3891,6 +3891,268 @@ function sanitizePublicOrder(order: OrderRecord) {
   return safe;
 }
 
+function escapeXml(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function resolveFeedBaseUrl(req: Request): string {
+  const xfHostRaw = req.get('x-forwarded-host') || req.get('host') || '';
+  const host = xfHostRaw.split(',')[0].trim();
+  if (host && /^[a-z0-9.-]+(?::\d+)?$/i.test(host)) {
+    const isLocal = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?$/i.test(host);
+    const xfProto = (req.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+    const proto =
+      xfProto === 'http' || xfProto === 'https'
+        ? isLocal
+          ? xfProto
+          : 'https'
+        : isLocal
+          ? 'http'
+          : 'https';
+    return `${proto}://${host}`;
+  }
+  return getPublicAppUrl() || 'https://edaknd.ru';
+}
+
+function resolveFeedAbsoluteUrl(rawUrl: string | undefined, baseUrl: string): string | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('//')) return `https:${trimmed}`;
+  if (trimmed.startsWith('/')) return `${baseUrl}${trimmed}`;
+  return `${baseUrl}/${trimmed}`;
+}
+
+function formatYmlDateMsk(): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Moscow',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date());
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+  const hour = get('hour') === '24' ? '00' : get('hour');
+  return `${get('year')}-${get('month')}-${get('day')} ${hour}:${get('minute')}`;
+}
+
+function buildYmlFeedXml(
+  db: StoreDatabase,
+  baseUrl: string,
+  options?: { inStockOnly?: boolean },
+): string {
+  const settings = normalizeSettings(db.settings);
+  const inStockOnly = options?.inStockOnly === true;
+  const cutoffHour = Math.max(
+    1,
+    Math.min(24, parseServerTimeHHMM(settings.orderCutoffTime, '18:00').hour || 18),
+  );
+
+  // Build valid positive integer category IDs per Yandex YML shops.dtd
+  const sortedCategories = [...db.categories].sort((a, b) => a.order - b.order);
+  const usedCatIds = new Set<string>();
+  const catIdToNum = new Map<string, string>();
+  const categoryXmlEntries: Array<{ numId: string; name: string }> = [];
+
+  for (const cat of sortedCategories) {
+    const clean = (cat.id || '').trim();
+    if (/^\d{1,12}$/.test(clean) && Number(clean) > 0 && !usedCatIds.has(clean)) {
+      usedCatIds.add(clean);
+      catIdToNum.set(clean, clean);
+      categoryXmlEntries.push({ numId: clean, name: cat.name || clean });
+    }
+  }
+  let nextSyntheticCatId = 900001;
+  const allocCatNumId = (rawCatId: string, fallbackName: string): string => {
+    const clean = (rawCatId || '').trim();
+    if (clean && catIdToNum.has(clean)) {
+      return catIdToNum.get(clean)!;
+    }
+    while (usedCatIds.has(String(nextSyntheticCatId))) {
+      nextSyntheticCatId++;
+    }
+    const assigned = String(nextSyntheticCatId++);
+    usedCatIds.add(assigned);
+    if (clean) catIdToNum.set(clean, assigned);
+    categoryXmlEntries.push({ numId: assigned, name: fallbackName || 'Прочее' });
+    return assigned;
+  };
+  for (const cat of sortedCategories) {
+    if (!catIdToNum.has((cat.id || '').trim())) {
+      allocCatNumId(cat.id, cat.name);
+    }
+  }
+
+  const usedOfferIds = new Set<string>();
+  const allocOfferId = (candidate: string): string => {
+    const base =
+      candidate
+        .replace(/[^A-Za-z0-9_-]/g, '')
+        .slice(0, 40) || 'item';
+    let id = base;
+    let suffix = 2;
+    while (usedOfferIds.has(id)) {
+      id = `${base.slice(0, 34)}_${suffix++}`;
+    }
+    usedOfferIds.add(id);
+    return id;
+  };
+
+  let nextGroupSynth = 700001;
+  const groupIdMap = new Map<string, string>();
+  const allocGroupId = (productId: string): string => {
+    if (groupIdMap.has(productId)) return groupIdMap.get(productId)!;
+    const clean = (productId || '').trim();
+    let gid = '';
+    if (/^\d{1,9}$/.test(clean) && Number(clean) > 0) {
+      gid = clean;
+    } else {
+      gid = String(nextGroupSynth++);
+    }
+    groupIdMap.set(productId, gid);
+    return gid;
+  };
+
+  const offerLines: string[] = [];
+  for (const product of db.products) {
+    if (inStockOnly && product.inStock === false) continue;
+
+    const validVariants = Array.isArray(product.variants)
+      ? product.variants.filter(
+          (v) => typeof v.price === 'number' && Number.isFinite(v.price) && v.price > 0 && v.label?.trim(),
+        )
+      : [];
+
+    const offerEntries =
+      validVariants.length > 0
+        ? validVariants.map((v, idx) => ({
+            offerId: allocOfferId(`${product.id}_v${idx + 1}`),
+            groupId: allocGroupId(product.id),
+            name: `${product.name} (${v.label.trim()})`,
+            price: Math.round(v.price),
+            variantLabel: v.label.trim(),
+          }))
+        : typeof product.price === 'number' && Number.isFinite(product.price) && product.price > 0
+          ? [
+              {
+                offerId: allocOfferId(product.id),
+                groupId: '',
+                name: product.name,
+                price: Math.round(product.price),
+                variantLabel: '',
+              },
+            ]
+          : [];
+
+    if (offerEntries.length === 0) continue;
+
+    const matchedByName =
+      !catIdToNum.has((product.categoryId || '').trim()) && product.categoryName
+        ? sortedCategories.find(
+            (c) => c.name.trim().toLowerCase() === product.categoryName.trim().toLowerCase(),
+          )
+        : undefined;
+    const catNumId = matchedByName
+      ? allocCatNumId(matchedByName.id, matchedByName.name)
+      : allocCatNumId(product.categoryId, product.categoryName || 'Каталог');
+
+    const offerUrl = `${baseUrl}/?product=${encodeURIComponent(product.id)}`;
+    const pictureUrl = resolveFeedAbsoluteUrl(product.image, baseUrl);
+    const availableStr = product.inStock === false ? 'false' : 'true';
+    const descText =
+      product.description?.trim() ||
+      `${product.name} — свежая продукция магазина «ПИКНИК» (г. Кандалакша).`;
+    const unitStr = product.unit || 'кг';
+    const minOrderVal =
+      typeof product.minOrder === 'number' && product.minOrder > 0 ? product.minOrder : 1;
+    const salesNotes = (
+      unitStr === 'кг'
+        ? `Цена за 1 кг, заказ от ${minOrderVal} кг`
+        : 'Цена за 1 шт.'
+    ).slice(0, 50);
+
+    for (const entry of offerEntries) {
+      const groupAttr = entry.groupId ? ` group_id="${escapeXml(entry.groupId)}"` : '';
+      const lines = [
+        `      <offer id="${escapeXml(entry.offerId)}" available="${availableStr}"${groupAttr}>`,
+        `        <url>${escapeXml(offerUrl)}</url>`,
+        `        <price>${entry.price}</price>`,
+        `        <currencyId>RUB</currencyId>`,
+        `        <categoryId>${escapeXml(catNumId)}</categoryId>`,
+        ...(pictureUrl ? [`        <picture>${escapeXml(pictureUrl)}</picture>`] : []),
+        `        <store>${settings.allowPickup ? 'true' : 'false'}</store>`,
+        `        <pickup>${settings.allowPickup ? 'true' : 'false'}</pickup>`,
+        `        <delivery>${settings.allowDelivery ? 'true' : 'false'}</delivery>`,
+        `        <name>${escapeXml(entry.name)}</name>`,
+        `        <vendor>ПИКНИК</vendor>`,
+        `        <description>${escapeXml(descText)}</description>`,
+        `        <sales_notes>${escapeXml(salesNotes)}</sales_notes>`,
+        `        <param name="Единица измерения">${escapeXml(unitStr)}</param>`,
+        ...(entry.variantLabel
+          ? [`        <param name="Фасовка / вес">${escapeXml(entry.variantLabel)}</param>`]
+          : []),
+        ...(product.subcategory?.trim()
+          ? [`        <param name="Раздел">${escapeXml(product.subcategory.trim())}</param>`]
+          : []),
+        `      </offer>`,
+      ];
+      offerLines.push(lines.join('\n'));
+    }
+  }
+
+  const categoryLines = categoryXmlEntries.map(
+    (c) => `      <category id="${escapeXml(c.numId)}">${escapeXml(c.name)}</category>`,
+  );
+
+  const deliveryOptBlock = settings.allowDelivery
+    ? [
+        `    <delivery-options>`,
+        `      <option cost="${Math.max(0, Math.round(settings.deliveryFee))}" days="0-1" order-before="${cutoffHour}"/>`,
+        `    </delivery-options>`,
+      ].join('\n')
+    : '';
+  const pickupOptBlock = settings.allowPickup
+    ? [
+        `    <pickup-options>`,
+        `      <option cost="0" days="0" order-before="${cutoffHour}"/>`,
+        `    </pickup-options>`,
+      ].join('\n')
+    : '';
+
+  return [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<!DOCTYPE yml_catalog SYSTEM "shops.dtd">`,
+    `<yml_catalog date="${escapeXml(formatYmlDateMsk())}">`,
+    `  <shop>`,
+    `    <name>ПИКНИК</name>`,
+    `    <company>ИП Данилов Евгений Львович</company>`,
+    `    <url>${escapeXml(baseUrl)}</url>`,
+    `    <platform>Piknik51</platform>`,
+    `    <currencies>`,
+    `      <currency id="RUB" rate="1"/>`,
+    `    </currencies>`,
+    `    <categories>`,
+    ...categoryLines,
+    `    </categories>`,
+    ...(deliveryOptBlock ? [deliveryOptBlock] : []),
+    ...(pickupOptBlock ? [pickupOptBlock] : []),
+    `    <offers>`,
+    ...offerLines,
+    `    </offers>`,
+    `  </shop>`,
+    `</yml_catalog>`,
+    '',
+  ].join('\n');
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -3900,6 +4162,22 @@ async function startServer() {
   app.use('/uploads', express.static(UPLOADS_DIR));
   app.use('/assets', express.static(path.resolve(__dirname, 'public', 'assets')));
   app.use(express.static(path.resolve(__dirname, 'public'), { index: false }));
+
+  // Public Yandex YML product feed (Yandex Business / Maps / Webmaster / Direct)
+  const handleYmlFeedRequest = (req: Request, res: Response) => {
+    const db = loadStore();
+    const baseUrl = resolveFeedBaseUrl(req);
+    const inStockOnly =
+      req.query.inStockOnly === '1' ||
+      req.query.inStockOnly === 'true' ||
+      req.query.availableOnly === '1' ||
+      req.query.availableOnly === 'true';
+    const xml = buildYmlFeedXml(db, baseUrl, { inStockOnly });
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    res.send(xml);
+  };
+  app.get(['/yml.xml', '/feed.yml', '/api/yml-feed'], handleYmlFeedRequest);
 
   // Store catalog read
   app.get('/api/store', (_req, res) => {
