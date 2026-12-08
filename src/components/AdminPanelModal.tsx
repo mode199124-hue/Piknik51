@@ -624,6 +624,17 @@ export function AdminPanelModal({
 
   // VK notification-only community token & recipient peer IDs
   const [vkNotifyChatIdsDraft, setVkNotifyChatIdsDraft] = useState<string>('');
+  const [vkSavedChatIds, setVkSavedChatIds] = useState<string>('');
+  const [vkEnvChatIds, setVkEnvChatIds] = useState<string[]>([]);
+  const [vkEffectivePeerIds, setVkEffectivePeerIds] = useState<string[]>([]);
+  const [vkServerNotifyEnabled, setVkServerNotifyEnabled] = useState<boolean | null>(null);
+  const [vkDiagnostics, setVkDiagnostics] = useState<{
+    at: string;
+    event: 'order' | 'cancel' | 'reminder' | 'test';
+    orderNumber?: string;
+    status: 'sent' | 'partial' | 'skipped' | 'error';
+    summary: string;
+  } | null>(null);
   const [vkCommunityTokenInfo, setVkCommunityTokenInfo] = useState<{
     hasToken: boolean;
     maskedToken: string;
@@ -636,6 +647,7 @@ export function AdminPanelModal({
   const [vkCommunityTokenInput, setVkCommunityTokenInput] = useState<string>('');
   const [showVkCommunityTokenInput, setShowVkCommunityTokenInput] = useState(false);
   const [vkNotifyTokenSaving, setVkNotifyTokenSaving] = useState(false);
+  const [vkIdsSaving, setVkIdsSaving] = useState(false);
   const [vkNotifyChatsLoading, setVkNotifyChatsLoading] = useState(false);
   const [vkNotifyTesting, setVkNotifyTesting] = useState(false);
   const [vkDiscoveredChats, setVkDiscoveredChats] = useState<
@@ -643,32 +655,68 @@ export function AdminPanelModal({
   >([]);
   const [vkNotifyChatsHint, setVkNotifyChatsHint] = useState<string>('');
 
-  const fetchAdminVkNotifications = useCallback(async (tokenOverride?: string | null) => {
-    const token = tokenOverride !== undefined ? tokenOverride : adminTokenRef.current;
-    try {
-      const res = await fetch('/api/admin/vk-notifications', {
-        credentials: 'include',
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-      });
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        vkChatIds?: string;
-        tokenInfo?: { hasToken: boolean; maskedToken: string; source: 'env' | 'saved' | 'none' };
-      };
-      setVkNotifyChatIdsDraft(typeof data.vkChatIds === 'string' ? data.vkChatIds : '');
+  const applyVkNotificationsPayload = useCallback(
+    (data: {
+      vkChatIds?: string;
+      envChatIds?: string[];
+      effectivePeerIds?: string[];
+      vkNotifyNewOrders?: boolean;
+      diagnostics?: {
+        at: string;
+        event: 'order' | 'cancel' | 'reminder' | 'test';
+        orderNumber?: string;
+        status: 'sent' | 'partial' | 'skipped' | 'error';
+        summary: string;
+      } | null;
+      tokenInfo?: { hasToken: boolean; maskedToken: string; source: 'env' | 'saved' | 'none' };
+    }) => {
+      if (typeof data.vkChatIds === 'string') {
+        setVkSavedChatIds(data.vkChatIds);
+        setVkNotifyChatIdsDraft(data.vkChatIds);
+      }
+      if (Array.isArray(data.envChatIds)) {
+        setVkEnvChatIds(data.envChatIds);
+      }
+      if (Array.isArray(data.effectivePeerIds)) {
+        setVkEffectivePeerIds(data.effectivePeerIds);
+      }
+      if (typeof data.vkNotifyNewOrders === 'boolean') {
+        setVkServerNotifyEnabled(data.vkNotifyNewOrders);
+      }
+      if (data.diagnostics !== undefined) {
+        setVkDiagnostics(data.diagnostics);
+      }
       if (data.tokenInfo) {
         setVkCommunityTokenInfo(data.tokenInfo);
       }
-    } catch {
-      // Keep current VK recipients draft
-    }
-  }, []);
+    },
+    [],
+  );
+
+  const fetchAdminVkNotifications = useCallback(
+    async (tokenOverride?: string | null) => {
+      const token = tokenOverride !== undefined ? tokenOverride : adminTokenRef.current;
+      try {
+        const res = await fetch('/api/admin/vk-notifications', {
+          credentials: 'include',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as Parameters<typeof applyVkNotificationsPayload>[0];
+        applyVkNotificationsPayload(data);
+      } catch {
+        // Keep current VK recipients draft
+      }
+    },
+    [applyVkNotificationsPayload],
+  );
 
   const saveVkNotificationsConfig = async (opts?: {
     clearToken?: boolean;
     successMsg?: string;
     chatIdsOverride?: string;
     omitChatIds?: boolean;
+    vkNotifyNewOrdersOverride?: boolean;
   }): Promise<boolean> => {
     const trimmedToken = vkCommunityTokenInput.trim();
     const res = await fetch('/api/admin/vk-notifications', {
@@ -682,6 +730,9 @@ export function AdminPanelModal({
                 opts?.chatIdsOverride !== undefined ? opts.chatIdsOverride : vkNotifyChatIdsDraft,
             }
           : {}),
+        ...(typeof opts?.vkNotifyNewOrdersOverride === 'boolean'
+          ? { vkNotifyNewOrders: opts.vkNotifyNewOrdersOverride }
+          : {}),
         ...(trimmedToken && !opts?.clearToken ? { vkCommunityToken: trimmedToken } : {}),
         ...(opts?.clearToken ? { clearToken: true } : {}),
       }),
@@ -690,19 +741,13 @@ export function AdminPanelModal({
       handleUnauthorized();
       return false;
     }
+    const data = (await res.json().catch(() => ({}))) as Parameters<
+      typeof applyVkNotificationsPayload
+    >[0] & { error?: string };
     if (!res.ok) {
-      throw new Error('Не удалось сохранить настройки уведомлений ВК');
+      throw new Error(data.error || 'Не удалось сохранить настройки уведомлений ВК');
     }
-    const data = (await res.json()) as {
-      vkChatIds?: string;
-      tokenInfo?: { hasToken: boolean; maskedToken: string; source: 'env' | 'saved' | 'none' };
-    };
-    if (typeof data.vkChatIds === 'string') {
-      setVkNotifyChatIdsDraft(data.vkChatIds);
-    }
-    if (data.tokenInfo) {
-      setVkCommunityTokenInfo(data.tokenInfo);
-    }
+    applyVkNotificationsPayload(data);
     if (trimmedToken || opts?.clearToken) {
       setVkCommunityTokenInput('');
     }
@@ -710,6 +755,22 @@ export function AdminPanelModal({
       notify(opts.successMsg);
     }
     return true;
+  };
+
+  const handleSaveVkChatIdsOnly = async (quietOnEmpty = false) => {
+    const trimmedDraft = vkNotifyChatIdsDraft.trim();
+    if (quietOnEmpty && trimmedDraft === vkSavedChatIds.trim()) return;
+    setVkIdsSaving(true);
+    setVkNotifyChatsHint('');
+    try {
+      await saveVkNotificationsConfig({
+        successMsg: quietOnEmpty ? undefined : 'ID получателей ВК сохранены на сервере',
+      });
+    } catch (err) {
+      setVkNotifyChatsHint(err instanceof Error ? err.message : 'Не удалось сохранить ID ВК');
+    } finally {
+      setVkIdsSaving(false);
+    }
   };
 
   const handleSaveVkCommunityTokenOnly = async () => {
@@ -749,7 +810,7 @@ export function AdminPanelModal({
     setVkNotifyChatsHint('');
     try {
       if (vkCommunityTokenInput.trim()) {
-        const savedOk = await saveVkNotificationsConfig();
+        const savedOk = await saveVkNotificationsConfig({ omitChatIds: true });
         if (!savedOk) return;
       }
       const res = await fetch('/api/admin/vk-chats', {
@@ -791,19 +852,24 @@ export function AdminPanelModal({
     }
   };
 
-  const handleTestVkNotification = async () => {
+  const handleTestVkNotification = async (mode: 'test' | 'order' = 'test') => {
     setVkNotifyTesting(true);
     setVkNotifyChatsHint('');
     try {
-      if (vkCommunityTokenInput.trim() || vkNotifyChatIdsDraft.trim()) {
-        const savedOk = await saveVkNotificationsConfig();
+      const idsChanged = vkNotifyChatIdsDraft.trim() !== vkSavedChatIds.trim();
+      const shouldSyncEnable =
+        settingsDraft.vkNotifyNewOrders && vkServerNotifyEnabled === false;
+      if (vkCommunityTokenInput.trim() || idsChanged || shouldSyncEnable) {
+        const savedOk = await saveVkNotificationsConfig({
+          ...(shouldSyncEnable ? { vkNotifyNewOrdersOverride: true } : {}),
+        });
         if (!savedOk) return;
       }
       const res = await fetch('/api/admin/vk-test', {
         method: 'POST',
         credentials: 'include',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ vkChatIds: vkNotifyChatIdsDraft }),
+        body: JSON.stringify({ vkChatIds: vkNotifyChatIdsDraft, mode }),
       });
       if (res.status === 401) {
         handleUnauthorized();
@@ -813,16 +879,34 @@ export function AdminPanelModal({
         ok?: boolean;
         sentTo?: number;
         total?: number;
+        vkNotifyNewOrders?: boolean;
+        diagnostics?: typeof vkDiagnostics;
+        warning?: string;
         failed?: Array<{ peerId: string; error: string }>;
         error?: string;
       };
+      if (typeof data.vkNotifyNewOrders === 'boolean') {
+        setVkServerNotifyEnabled(data.vkNotifyNewOrders);
+      }
+      if (data.diagnostics !== undefined) {
+        setVkDiagnostics(data.diagnostics);
+      }
       if (!res.ok || !data.ok) {
         setVkNotifyChatsHint(data.error || 'Не удалось отправить тестовое сообщение в ВКонтакте');
         return;
       }
-      notify(`Тестовое сообщение отправлено в ВКонтакте (${data.sentTo || 1})`);
-    } catch {
-      setVkNotifyChatsHint('Ошибка отправки тестового сообщения в ВКонтакте');
+      if (data.warning) {
+        setVkNotifyChatsHint(data.warning);
+      }
+      notify(
+        mode === 'order'
+          ? `Тест заказа отправлен в ВКонтакте (${data.sentTo || 1})`
+          : `Тестовое сообщение отправлено в ВКонтакте (${data.sentTo || 1})`,
+      );
+    } catch (err) {
+      setVkNotifyChatsHint(
+        err instanceof Error ? err.message : 'Ошибка отправки тестового сообщения в ВКонтакте',
+      );
     } finally {
       setVkNotifyTesting(false);
     }
@@ -1220,6 +1304,7 @@ export function AdminPanelModal({
         fetchAdminContest(nextToken),
         fetchAdminVk(nextToken),
         fetchAdminMaxNotifications(nextToken),
+        fetchAdminVkNotifications(nextToken),
       ]);
     } catch {
       setAuthError('Ошибка соединения с сервером');
@@ -1596,7 +1681,7 @@ export function AdminPanelModal({
         const err = (await res.json()) as { error?: string };
         throw new Error(err.error || 'Не удалось сохранить настройки');
       }
-      await onRefreshStore();
+      await Promise.all([onRefreshStore(), fetchAdminVkNotifications()]);
       notify(customSuccessMessage || 'Настройки магазина сохранены');
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Ошибка сохранения настроек');
@@ -4106,8 +4191,13 @@ export function AdminPanelModal({
                             if (!maxOk) return;
                             const vkOk = await saveVkNotificationsConfig();
                             if (!vkOk) return;
-                          } catch {
-                            // Settings save still reports any fatal error
+                          } catch (err) {
+                            setErrorMessage(
+                              err instanceof Error
+                                ? err.message
+                                : 'Не удалось сохранить параметры MAX или ВКонтакте',
+                            );
+                            return;
                           }
                           await handleSaveSettings(
                             settingsDraft,
@@ -4471,8 +4561,63 @@ export function AdminPanelModal({
                               ВКонтакте (опционально, только уведомления)
                             </h4>
                             <p className="text-xs text-white/60 mt-0.5">
-                              Заказы, отмены и напоминания придут вам в личные сообщения от имени вашей группы ВК.
+                              Заказы, отмены и напоминания придут вам в личные сообщения или рабочую беседу от имени вашей группы ВК.
                             </p>
+                          </div>
+
+                          <div className="p-3 rounded-xl bg-[#0C0D0D] border border-white/10 space-y-1.5 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                              <span
+                                className={
+                                  vkCommunityTokenInfo.hasToken ? 'text-emerald-400' : 'text-amber-300'
+                                }
+                              >
+                                Ключ: {vkCommunityTokenInfo.hasToken ? 'подключён' : 'не задан'}
+                              </span>
+                              <span
+                                className={
+                                  vkEffectivePeerIds.length > 0 ? 'text-emerald-400' : 'text-amber-300'
+                                }
+                              >
+                                На сервере ID:{' '}
+                                {vkEffectivePeerIds.length > 0
+                                  ? vkEffectivePeerIds.join(', ')
+                                  : 'не сохранены'}
+                                {vkEnvChatIds.length > 0 ? ' (вкл. .env)' : ''}
+                              </span>
+                              <span
+                                className={
+                                  vkServerNotifyEnabled !== false ? 'text-emerald-400' : 'text-red-300'
+                                }
+                              >
+                                Заказы в ВК:{' '}
+                                {vkServerNotifyEnabled === false ? 'ВЫКЛЮЧЕНЫ на сервере' : 'включены'}
+                              </span>
+                            </div>
+                            {vkDiagnostics && (
+                              <div
+                                className={`pt-1 border-t border-white/10 leading-relaxed ${
+                                  vkDiagnostics.status === 'sent'
+                                    ? 'text-emerald-300/90'
+                                    : vkDiagnostics.status === 'partial' || vkDiagnostics.status === 'skipped'
+                                      ? 'text-amber-300/95'
+                                      : 'text-red-300/95'
+                                }`}
+                              >
+                                <span className="text-white/55">
+                                  Последняя попытка (
+                                  {new Date(vkDiagnostics.at).toLocaleString('ru-RU', {
+                                    timeZone: 'Europe/Moscow',
+                                    day: '2-digit',
+                                    month: '2-digit',
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}{' '}
+                                  МСК):{' '}
+                                </span>
+                                {vkDiagnostics.summary}
+                              </div>
+                            )}
                           </div>
 
                           <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0C0D0D] border border-white/10 cursor-pointer">
@@ -4584,20 +4729,45 @@ export function AdminPanelModal({
                                 <button
                                   type="button"
                                   disabled={vkNotifyTesting}
-                                  onClick={() => void handleTestVkNotification()}
+                                  onClick={() => void handleTestVkNotification('test')}
                                   className="px-3 h-8 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-xs font-medium text-[#FACC15] hover:bg-[#FACC15]/20 disabled:opacity-50 cursor-pointer"
                                 >
                                   {vkNotifyTesting ? 'Отправка...' : 'Проверить'}
                                 </button>
+                                <button
+                                  type="button"
+                                  disabled={vkNotifyTesting}
+                                  onClick={() => void handleTestVkNotification('order')}
+                                  className="px-3 h-8 rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white/90 hover:border-[#FACC15]/60 hover:text-[#FACC15] disabled:opacity-50 cursor-pointer"
+                                >
+                                  Тест заказа
+                                </button>
                               </div>
                             </div>
-                            <input
-                              type="text"
-                              value={vkNotifyChatIdsDraft}
-                              onChange={(e) => setVkNotifyChatIdsDraft(e.target.value)}
-                              placeholder="Например: 123456789"
-                              className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#171918] text-xs font-mono text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
-                            />
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <input
+                                type="text"
+                                value={vkNotifyChatIdsDraft}
+                                onChange={(e) => setVkNotifyChatIdsDraft(e.target.value)}
+                                onBlur={() => {
+                                  if (vkNotifyChatIdsDraft.trim() !== vkSavedChatIds.trim()) {
+                                    void handleSaveVkChatIdsOnly(true);
+                                  }
+                                }}
+                                placeholder="Например: 123456789, 2000000001"
+                                className="flex-1 h-10 px-3 rounded-lg border border-white/15 bg-[#171918] text-xs font-mono text-white placeholder:text-white/35 focus:outline-none focus:border-[#FACC15]"
+                              />
+                              {vkNotifyChatIdsDraft.trim() !== vkSavedChatIds.trim() && (
+                                <button
+                                  type="button"
+                                  disabled={vkIdsSaving || saving}
+                                  onClick={() => void handleSaveVkChatIdsOnly(false)}
+                                  className="px-3.5 h-10 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-xs font-medium text-[#FACC15] hover:bg-[#FACC15]/20 disabled:opacity-50 cursor-pointer shrink-0"
+                                >
+                                  {vkIdsSaving ? 'Сохранение...' : 'Сохранить ID'}
+                                </button>
+                              )}
+                            </div>
                             {vkDiscoveredChats.length > 0 && (
                               <div className="flex flex-wrap gap-1.5 pt-1">
                                 {vkDiscoveredChats.map((item) => (
@@ -4612,10 +4782,17 @@ export function AdminPanelModal({
                                       if (!existing.includes(item.id)) {
                                         const updated = [...existing, item.id].join(', ');
                                         setVkNotifyChatIdsDraft(updated);
+                                        setVkNotifyChatsHint('');
                                         void saveVkNotificationsConfig({
                                           chatIdsOverride: updated,
                                           successMsg: 'ID получателя ВК сохранён',
-                                        }).catch(() => {});
+                                        }).catch((err) => {
+                                          setVkNotifyChatsHint(
+                                            err instanceof Error
+                                              ? err.message
+                                              : 'Не удалось сохранить ID ВК',
+                                          );
+                                        });
                                       }
                                     }}
                                     className="px-2.5 py-1 rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 text-[11px] text-[#FACC15] hover:bg-[#FACC15]/20 cursor-pointer"

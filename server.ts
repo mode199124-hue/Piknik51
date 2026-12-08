@@ -507,6 +507,17 @@ interface BroadcastHistoryRecord {
   maxSent: number;
 }
 
+export interface VkNotifyDiagnosticsRecord {
+  at: string;
+  event: 'order' | 'cancel' | 'reminder' | 'test';
+  orderNumber?: string;
+  status: 'sent' | 'partial' | 'skipped' | 'error';
+  summary: string;
+  targets: string[];
+  succeeded: string[];
+  failed: Array<{ peerId: string; errorCode?: number; error: string }>;
+}
+
 interface StoreDatabase {
   categories: CategoryRecord[];
   products: ProductRecord[];
@@ -518,6 +529,7 @@ interface StoreDatabase {
   lastDailyReportDate?: string;
   maxAdminChatIds?: string;
   vkAdminChatIds?: string;
+  vkNotifyDiagnostics?: VkNotifyDiagnosticsRecord;
   phoneToTelegramChat?: Record<string, string>;
   phoneToMaxChat?: Record<string, string>;
   telegramBotUsers?: string[];
@@ -851,6 +863,9 @@ function loadStore(): StoreDatabase {
             : {}),
           ...(typeof parsed.vkAdminChatIds === 'string'
             ? { vkAdminChatIds: parsed.vkAdminChatIds }
+            : {}),
+          ...(parsed.vkNotifyDiagnostics && typeof parsed.vkNotifyDiagnostics === 'object'
+            ? { vkNotifyDiagnostics: parsed.vkNotifyDiagnostics }
             : {}),
           ...(Array.isArray(parsed.telegramBotUsers)
             ? {
@@ -1647,16 +1662,50 @@ async function sendMaxOrderNotification(orderId: string): Promise<void> {
 }
 
 // Notification-only VK Community sender (strictly text notifications, zero reports/keyboards)
+function normalizeVkTokenRaw(raw?: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw.trim().replace(/^["']+|["']+$/g, '').trim();
+}
+
+function normalizeVkPeerEntry(entry: string): string {
+  const trimmed = entry.trim();
+  const idMatch = trimmed.match(/^(?:(?:https?:\/\/)?(?:m\.)?vk\.(?:com|ru)\/)?id(\d+)$/i);
+  if (idMatch) return idMatch[1];
+  return trimmed;
+}
+
 function parseVkPeerIdList(raw?: string): string[] {
   if (!raw || typeof raw !== 'string') return [];
   return Array.from(
     new Set(
       raw
         .split(/[\s,;]+/)
-        .map((id) => id.trim())
-        .filter((id) => /^-?\d+$/.test(id)),
+        .map((id) => normalizeVkPeerEntry(id))
+        .filter((id) => /^\d+$/.test(id)),
     ),
   );
+}
+
+function findInvalidVkPeerIdEntries(raw?: string): string[] {
+  if (!raw || typeof raw !== 'string') return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\s,;]+/)
+        .map((id) => normalizeVkPeerEntry(id))
+        .filter((id) => id.length > 0 && !/^\d+$/.test(id)),
+    ),
+  );
+}
+
+function formatInvalidVkPeerError(entry: string): string {
+  if (entry.startsWith('-') && /^-\d+$/.test(entry)) {
+    return `ID ${entry} начинается с минуса — это ID сообщества/страницы, туда бот писать не может. Для личных сообщений нужен ваш ID (число без минуса), а для беседы — ID вида 2000000001 из кнопки «Найти ID из сообщений группе».`;
+  }
+  if (/c\d+/i.test(entry) || entry.includes('vk.')) {
+    return `«${entry}» не подходит — у бота свой ID беседы (вида 2000000001). Нажмите «Найти ID из сообщений группе», чтобы подставить правильный ID.`;
+  }
+  return `Неверный формат ID «${entry}» — укажите число (например 123456789 или 2000000001).`;
 }
 
 function getVkCommunityTokenInfo(): {
@@ -1666,8 +1715,8 @@ function getVkCommunityTokenInfo(): {
   maskedToken: string;
 } {
   const auth = loadAuthConfig();
-  const savedToken = auth.vkCommunityToken?.trim() || '';
-  const envToken = process.env.VK_COMMUNITY_TOKEN?.trim() || '';
+  const savedToken = normalizeVkTokenRaw(auth.vkCommunityToken);
+  const envToken = normalizeVkTokenRaw(process.env.VK_COMMUNITY_TOKEN);
   const token = savedToken || envToken;
   const source: 'env' | 'saved' | 'none' = savedToken ? 'saved' : envToken ? 'env' : 'none';
   const maskedToken =
@@ -1698,12 +1747,16 @@ function getVkNotifyConfig(db?: StoreDatabase): { token: string; adminPeerIds: s
 
 function htmlToVkPlainText(htmlText: string): string {
   return htmlText
+    .replace(/<a\s+[^>]*href=["']([^"']+)["'][^>]*>(.*?)<\/a>/gi, '$2 ($1)')
     .replace(/<\/?(?:b|strong|i|em|u|s|code|pre)>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]+>/g, '')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"');
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/g, '&');
 }
 
 type VkSendResult = {
@@ -1713,6 +1766,16 @@ type VkSendResult = {
   errorMsg?: string;
   friendlyError?: string;
 };
+
+function recordVkNotifyDiagnostics(diag: VkNotifyDiagnosticsRecord): void {
+  try {
+    const latestDb = loadStore();
+    latestDb.vkNotifyDiagnostics = diag;
+    saveStore(latestDb);
+  } catch (err) {
+    console.warn('Failed to persist VK diagnostics:', err);
+  }
+}
 
 function formatVkSendError(peerId: string, code?: number, rawMsg?: string): string {
   if (peerId.startsWith('-')) {
@@ -1744,7 +1807,7 @@ async function sendVkCommunityMessageDetailed(
   htmlText: string,
 ): Promise<VkSendResult> {
   const token = getVkCommunityTokenInfo().token;
-  const cleanPeer = (peerId || '').trim();
+  const cleanPeer = normalizeVkPeerEntry(peerId || '');
   if (!token) {
     return { ok: false, peerId: cleanPeer, friendlyError: 'Ключ сообщества ВК не настроен' };
   }
@@ -1752,7 +1815,7 @@ async function sendVkCommunityMessageDetailed(
     return {
       ok: false,
       peerId: cleanPeer,
-      friendlyError: `Некорректный ID «${cleanPeer}» — должно быть число (например 123456789 или 2000000001).`,
+      friendlyError: formatInvalidVkPeerError(cleanPeer || peerId || ''),
     };
   }
   if (cleanPeer.startsWith('-')) {
@@ -1821,26 +1884,102 @@ async function sendVkCommunityMessageDetailed(
   }
 }
 
-async function sendVkCommunityMessage(peerId: string, htmlText: string): Promise<boolean> {
-  const result = await sendVkCommunityMessageDetailed(peerId, htmlText);
-  return result.ok;
-}
-
 async function sendVkOrderNotification(orderId: string): Promise<void> {
   const db = loadStore();
-  const vkCfg = getVkNotifyConfig(db);
-  if (!vkCfg || vkCfg.adminPeerIds.length === 0) return;
-
-  const settings = normalizeSettings(db.settings);
-  if (!settings.vkNotifyNewOrders) return;
-
   const order = db.orders.find((o) => o.id === orderId);
   if (!order) return;
 
+  const at = new Date().toISOString();
+  const settings = normalizeSettings(db.settings);
+  if (!settings.vkNotifyNewOrders) {
+    console.info(`[VK] Skipped order ${order.orderNumber}: vkNotifyNewOrders is disabled`);
+    recordVkNotifyDiagnostics({
+      at,
+      event: 'order',
+      orderNumber: order.orderNumber,
+      status: 'skipped',
+      summary: `Заказ ${order.orderNumber} не отправлен в ВК: в настройках выключена галочка уведомлений ВКонтакте.`,
+      targets: [],
+      succeeded: [],
+      failed: [],
+    });
+    return;
+  }
+
+  const vkCfg = getVkNotifyConfig(db);
+  if (!vkCfg) {
+    console.warn(`[VK] Skipped order ${order.orderNumber}: VK community token is not configured`);
+    recordVkNotifyDiagnostics({
+      at,
+      event: 'order',
+      orderNumber: order.orderNumber,
+      status: 'skipped',
+      summary: `Заказ ${order.orderNumber} не отправлен в ВК: не задан ключ сообщества ВК.`,
+      targets: [],
+      succeeded: [],
+      failed: [],
+    });
+    return;
+  }
+
+  const invalidSaved = findInvalidVkPeerIdEntries(db.vkAdminChatIds);
+  if (vkCfg.adminPeerIds.length === 0) {
+    const invalidHint =
+      invalidSaved.length > 0 ? ` (${formatInvalidVkPeerError(invalidSaved[0])})` : '';
+    console.warn(`[VK] Skipped order ${order.orderNumber}: no valid adminPeerIds configured`);
+    recordVkNotifyDiagnostics({
+      at,
+      event: 'order',
+      orderNumber: order.orderNumber,
+      status: 'skipped',
+      summary: `Заказ ${order.orderNumber} не отправлен в ВК: на сервере не указаны ID получателей.${invalidHint}`,
+      targets: [],
+      succeeded: [],
+      failed: [],
+    });
+    return;
+  }
+
   const text = buildTelegramOrderText(order);
-  await Promise.all(
-    vkCfg.adminPeerIds.map((peerId) => sendVkCommunityMessage(peerId, text)),
+  const results = await Promise.all(
+    vkCfg.adminPeerIds.map((peerId) => sendVkCommunityMessageDetailed(peerId, text)),
   );
+  const succeeded = results.filter((r) => r.ok).map((r) => r.peerId);
+  const failed = results
+    .filter((r) => !r.ok)
+    .map((r) => ({
+      peerId: r.peerId,
+      errorCode: r.errorCode,
+      error: r.friendlyError || `Ошибка отправки на ${r.peerId}`,
+    }));
+
+  const status: VkNotifyDiagnosticsRecord['status'] =
+    succeeded.length === vkCfg.adminPeerIds.length
+      ? 'sent'
+      : succeeded.length > 0
+        ? 'partial'
+        : 'error';
+  const summary =
+    status === 'sent'
+      ? `Заказ ${order.orderNumber} доставлен в ВК (${succeeded.join(', ')}).`
+      : status === 'partial'
+        ? `Заказ ${order.orderNumber}: доставлено ${succeeded.length} из ${vkCfg.adminPeerIds.length}. Ошибка: ${failed.map((f) => f.error).join(' ')}`
+        : `Заказ ${order.orderNumber} НЕ доставлен в ВК: ${failed.map((f) => f.error).join(' ')}`;
+
+  if (failed.length > 0) {
+    console.warn(`[VK] Order ${order.orderNumber} notification issue: ${summary}`);
+  }
+
+  recordVkNotifyDiagnostics({
+    at,
+    event: 'order',
+    orderNumber: order.orderNumber,
+    status,
+    summary,
+    targets: vkCfg.adminPeerIds,
+    succeeded,
+    failed,
+  });
 }
 
 async function sendCustomerOrderConfirmation(order: OrderRecord): Promise<void> {
@@ -2119,9 +2258,29 @@ async function sendVkCancellationAlert(
       ? buildCustomerCancellationAlertText(order)
       : buildAdminOrderCancellationText(order);
 
-  await Promise.all(
-    vkCfg.adminPeerIds.map((peerId) => sendVkCommunityMessage(peerId, alertText)),
+  const results = await Promise.all(
+    vkCfg.adminPeerIds.map((peerId) => sendVkCommunityMessageDetailed(peerId, alertText)),
   );
+  const succeeded = results.filter((r) => r.ok).map((r) => r.peerId);
+  const failed = results
+    .filter((r) => !r.ok)
+    .map((r) => ({
+      peerId: r.peerId,
+      errorCode: r.errorCode,
+      error: r.friendlyError || `Ошибка отправки на ${r.peerId}`,
+    }));
+  if (failed.length > 0) {
+    recordVkNotifyDiagnostics({
+      at: new Date().toISOString(),
+      event: 'cancel',
+      orderNumber: order.orderNumber,
+      status: succeeded.length > 0 ? 'partial' : 'error',
+      summary: `Отмена ${order.orderNumber} в ВК: ${failed.map((f) => f.error).join(' ')}`,
+      targets: vkCfg.adminPeerIds,
+      succeeded,
+      failed,
+    });
+  }
 }
 
 async function notifyCustomerPriceChange(order: OrderRecord, oldTotal: number): Promise<void> {
@@ -3841,7 +4000,23 @@ function startMaxOrderReminderScheduler(): void {
         }
         if (canSendVk && vkCfg) {
           sends.push(
-            ...vkCfg.adminPeerIds.map((peerId) => sendVkCommunityMessage(peerId, text)),
+            ...vkCfg.adminPeerIds.map((peerId) =>
+              sendVkCommunityMessageDetailed(peerId, text).then((r) => {
+                if (!r.ok) {
+                  recordVkNotifyDiagnostics({
+                    at: new Date().toISOString(),
+                    event: 'reminder',
+                    orderNumber: item.order.orderNumber,
+                    status: 'error',
+                    summary: `Напоминание ${item.order.orderNumber} в ВК: ${r.friendlyError || 'ошибка'}`,
+                    targets: vkCfg.adminPeerIds,
+                    succeeded: [],
+                    failed: [{ peerId: r.peerId, errorCode: r.errorCode, error: r.friendlyError || 'ошибка' }],
+                  });
+                }
+                return r;
+              }),
+            ),
           );
         }
         if (canSendTg && tg) {
@@ -3860,7 +4035,23 @@ function startMaxOrderReminderScheduler(): void {
         }
         if (canSendVk && vkCfg) {
           sends.push(
-            ...vkCfg.adminPeerIds.map((peerId) => sendVkCommunityMessage(peerId, text)),
+            ...vkCfg.adminPeerIds.map((peerId) =>
+              sendVkCommunityMessageDetailed(peerId, text).then((r) => {
+                if (!r.ok) {
+                  recordVkNotifyDiagnostics({
+                    at: new Date().toISOString(),
+                    event: 'reminder',
+                    orderNumber: item.order.orderNumber,
+                    status: 'error',
+                    summary: `Напоминание о слоте ${item.order.orderNumber} в ВК: ${r.friendlyError || 'ошибка'}`,
+                    targets: vkCfg.adminPeerIds,
+                    succeeded: [],
+                    failed: [{ peerId: r.peerId, errorCode: r.errorCode, error: r.friendlyError || 'ошибка' }],
+                  });
+                }
+                return r;
+              }),
+            ),
           );
         }
         if (canSendTg && tg) {
@@ -4477,17 +4668,28 @@ async function startServer() {
   });
 
   // --- Notification-only VK Community endpoints ---
-  app.get('/api/admin/vk-notifications', requireAdmin, (_req, res) => {
-    const db = loadStore();
+  const buildVkNotificationsPayload = (db: StoreDatabase) => {
     const tokenInfo = getVkCommunityTokenInfo();
-    res.json({
+    const envChatIds = parseVkPeerIdList(process.env.VK_ADMIN_CHAT_ID);
+    const savedChatIds = parseVkPeerIdList(db.vkAdminChatIds);
+    const effectivePeerIds = Array.from(new Set([...envChatIds, ...savedChatIds]));
+    return {
       vkChatIds: typeof db.vkAdminChatIds === 'string' ? db.vkAdminChatIds : '',
+      envChatIds,
+      effectivePeerIds,
+      vkNotifyNewOrders: normalizeSettings(db.settings).vkNotifyNewOrders,
+      diagnostics: db.vkNotifyDiagnostics || null,
       tokenInfo: {
         hasToken: tokenInfo.hasToken,
         maskedToken: tokenInfo.maskedToken,
         source: tokenInfo.source,
       },
-    });
+    };
+  };
+
+  app.get('/api/admin/vk-notifications', requireAdmin, (_req, res) => {
+    const db = loadStore();
+    res.json(buildVkNotificationsPayload(db));
   });
 
   app.put('/api/admin/vk-notifications', requireAdmin, (req, res) => {
@@ -4496,11 +4698,27 @@ async function startServer() {
       vkChatIds?: unknown;
       vkCommunityToken?: unknown;
       clearToken?: unknown;
+      vkNotifyNewOrders?: unknown;
     };
 
     if (typeof body.vkChatIds === 'string') {
+      const invalidEntries = findInvalidVkPeerIdEntries(body.vkChatIds);
+      if (invalidEntries.length > 0) {
+        res.status(400).json({
+          error: invalidEntries.map((entry) => formatInvalidVkPeerError(entry)).join(' '),
+        });
+        return;
+      }
       const sanitized = parseVkPeerIdList(body.vkChatIds).slice(0, 20).join(', ');
       db.vkAdminChatIds = sanitized;
+      saveStore(db);
+    }
+
+    if (typeof body.vkNotifyNewOrders === 'boolean') {
+      db.settings = normalizeSettings({
+        ...normalizeSettings(db.settings),
+        vkNotifyNewOrders: body.vkNotifyNewOrders,
+      });
       saveStore(db);
     }
 
@@ -4509,21 +4727,15 @@ async function startServer() {
       delete auth.vkCommunityToken;
       saveAuthConfig(auth);
     } else if (typeof body.vkCommunityToken === 'string' && body.vkCommunityToken.trim()) {
-      const cleanToken = body.vkCommunityToken.trim().slice(0, 512);
-      const auth = loadAuthConfig();
-      auth.vkCommunityToken = cleanToken;
-      saveAuthConfig(auth);
+      const cleanToken = normalizeVkTokenRaw(body.vkCommunityToken).slice(0, 512);
+      if (cleanToken) {
+        const auth = loadAuthConfig();
+        auth.vkCommunityToken = cleanToken;
+        saveAuthConfig(auth);
+      }
     }
 
-    const tokenInfo = getVkCommunityTokenInfo();
-    res.json({
-      vkChatIds: typeof db.vkAdminChatIds === 'string' ? db.vkAdminChatIds : '',
-      tokenInfo: {
-        hasToken: tokenInfo.hasToken,
-        maskedToken: tokenInfo.maskedToken,
-        source: tokenInfo.source,
-      },
-    });
+    res.json(buildVkNotificationsPayload(loadStore()));
   });
 
   app.get('/api/admin/vk-chats', requireAdmin, async (_req, res) => {
@@ -4702,14 +4914,9 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body || {}) as { vkChatIds?: unknown };
+    const body = (req.body || {}) as { vkChatIds?: unknown; mode?: unknown };
     const rawDraft = typeof body.vkChatIds === 'string' ? body.vkChatIds.trim() : '';
-    const invalidDraftEntries = rawDraft
-      ? rawDraft
-          .split(/[\s,;]+/)
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0 && !/^-?\d+$/.test(s))
-      : [];
+    const invalidDraftEntries = findInvalidVkPeerIdEntries(rawDraft);
     const draftIds = parseVkPeerIdList(rawDraft);
     const envIds = parseVkPeerIdList(process.env.VK_ADMIN_CHAT_ID);
     const savedIds = rawDraft ? [] : parseVkPeerIdList(db.vkAdminChatIds);
@@ -4723,8 +4930,39 @@ async function startServer() {
       return;
     }
 
-    const text =
-      '✅ Тестовое уведомление от магазина «ПИКНИК»\nСвязь с сообществом ВКонтакте настроена — заказы, отмены и напоминания будут приходить сюда.';
+    const isOrderMode = body.mode === 'order';
+    const text = isOrderMode
+      ? buildTelegramOrderText({
+          id: 'test_order',
+          orderNumber: 'ТЕСТ-001',
+          createdAt: new Date().toISOString(),
+          customerName: 'Тестовый клиент',
+          phone: '+7 900 000-00-00',
+          deliveryType: 'delivery',
+          city: 'Кандалакша',
+          address: 'ул. Советская, д. 5',
+          deliveryDate: 'Сегодня',
+          deliverySlot: '10:30 – 12:30',
+          paymentMethod: 'card',
+          comment: 'Тест уведомления о новом заказе ВКонтакте',
+          consentAccepted: true,
+          items: [
+            {
+              productId: 'test',
+              name: 'Шашлык из свиной шеи (тест)',
+              price: 890,
+              unit: 'кг',
+              quantity: 1,
+              image: '',
+            },
+          ],
+          subtotal: 890,
+          deliveryFee: 0,
+          total: 890,
+          status: 'Новый',
+        })
+      : '✅ Тестовое уведомление от магазина «ПИКНИК»\nСвязь с сообществом ВКонтакте настроена — заказы, отмены и напоминания будут приходить сюда.';
+
     const results = await Promise.all(
       targets.map((id) => sendVkCommunityMessageDetailed(id, text)),
     );
@@ -4733,10 +4971,7 @@ async function startServer() {
       ...invalidDraftEntries.map((entry) => ({
         peerId: entry,
         errorCode: undefined as number | undefined,
-        error:
-          /c\d+/i.test(entry) || entry.includes('vk.')
-            ? `«${entry}» не подходит — у бота свой ID беседы (вида 2000000001). Нажмите «Найти ID из сообщений группе», чтобы подставить правильный ID.`
-            : `Неверный формат ID «${entry}» — укажите число (например 123456789 или 2000000001).`,
+        error: formatInvalidVkPeerError(entry),
       })),
       ...results
         .filter((r) => !r.ok)
@@ -4748,6 +4983,35 @@ async function startServer() {
     ];
 
     const totalTargets = targets.length + invalidDraftEntries.length;
+    const settings = normalizeSettings(db.settings);
+    const vkNotifyNewOrders = settings.vkNotifyNewOrders;
+    const notifyDisabledWarning = !vkNotifyNewOrders
+      ? ' Внимание: галочка «Уведомлять в ВКонтакте о заказах» сейчас ВЫКЛЮЧЕНА на сервере — включите её и нажмите «Сохранить уведомления», иначе реальные заказы приходить не будут!'
+      : '';
+
+    const diagStatus: VkNotifyDiagnosticsRecord['status'] =
+      succeeded.length === totalTargets && totalTargets > 0
+        ? 'sent'
+        : succeeded.length > 0
+          ? 'partial'
+          : 'error';
+    const diagSummary =
+      succeeded.length === 0
+        ? `Тест ВК не доставлен: ${failed.map((f) => f.error).join(' ')}`
+        : failed.length > 0
+          ? `Тест ВК доставлен частично (${succeeded.length} из ${totalTargets}): ${failed.map((f) => f.error).join(' ')}`
+          : `Тестовое сообщение доставлено (${succeeded.join(', ')}).${notifyDisabledWarning}`;
+    const diagnostics: VkNotifyDiagnosticsRecord = {
+      at: new Date().toISOString(),
+      event: 'test',
+      ...(isOrderMode ? { orderNumber: 'ТЕСТ-001' } : {}),
+      status: diagStatus,
+      summary: diagSummary,
+      targets,
+      succeeded,
+      failed,
+    };
+    recordVkNotifyDiagnostics(diagnostics);
 
     if (succeeded.length === 0) {
       res.status(failed.some((f) => f.errorCode) ? 502 : 400).json({
@@ -4756,6 +5020,8 @@ async function startServer() {
         total: totalTargets,
         succeeded: [],
         failed,
+        vkNotifyNewOrders,
+        diagnostics,
         error:
           failed.map((f) => f.error).join(' ') ||
           'Не удалось отправить сообщение в ВК. Проверьте права ключа (сообщения сообщества) и что вы уже написали в свою группу.',
@@ -4769,6 +5035,9 @@ async function startServer() {
       total: totalTargets,
       succeeded,
       failed,
+      vkNotifyNewOrders,
+      diagnostics,
+      ...(notifyDisabledWarning ? { warning: notifyDisabledWarning.trim() } : {}),
       ...(failed.length > 0
         ? {
             error: `Отправлено в ${succeeded.length} из ${totalTargets}. Не дошло: ${failed.map((f) => f.error).join(' ')}`,
