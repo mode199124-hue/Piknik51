@@ -5,6 +5,18 @@ import type { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { VkMessagesStore } from './src/server/vkMessagesStore.ts';
+import {
+  VkBotsLongPollRunner,
+  buildVkMessagesSendParams,
+  buildVkOrderKeyboard,
+  extractVkSendResponseIds,
+  handleVkMessageEvent,
+  isVkPrivatePeerId,
+  sanitizeVkLogText,
+  syncVkOrderMessagesForOrder,
+  type VkInlineKeyboard,
+} from './src/server/vkInteractive.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,12 +33,14 @@ const ANALYTICS_PATH = path.join(DATA_DIR, 'analytics.json');
 const CUSTOMERS_PATH = path.join(DATA_DIR, 'customers.json');
 const SEED_PATH = path.join(REPO_DATA_DIR, 'seedStore.json');
 const AUTH_PATH = path.join(DATA_DIR, 'auth.json');
+const VK_MESSAGES_DB_PATH = path.join(DATA_DIR, 'piknik.db');
 const UPLOADS_DIR = process.env.PIKNIK_UPLOADS_DIR?.trim()
   ? path.resolve(process.env.PIKNIK_UPLOADS_DIR.trim())
   : path.resolve(__dirname, 'public', 'uploads');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+const vkMessagesStore = new VkMessagesStore(VK_MESSAGES_DB_PATH);
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -41,6 +55,23 @@ export interface CategoryRecord {
   subtitle: string;
   image: string;
   order: number;
+}
+
+export interface HeroSlideRecord {
+  id: string;
+  enabled: boolean;
+  order: number;
+  eyebrow: string;
+  title: string;
+  subtitle: string;
+  location?: string;
+  image: string;
+  imageLayout?: 'backdrop' | 'poster';
+  actionType: 'category' | 'url' | 'phone' | 'none';
+  actionValue: string;
+  ctaLabel: string;
+  secondaryLabel?: string;
+  secondaryUrl?: string;
 }
 
 export interface ProductVariantRecord {
@@ -522,6 +553,7 @@ interface StoreDatabase {
   categories: CategoryRecord[];
   products: ProductRecord[];
   orders: OrderRecord[];
+  heroSlides?: HeroSlideRecord[];
   settings?: StoreSettingsRecord;
   contest?: ContestConfigRecord;
   vkFeed?: VkFeedConfigRecord;
@@ -832,12 +864,161 @@ function normalizeVkFeedConfig(raw?: Partial<VkFeedConfigRecord>): VkFeedConfigR
   };
 }
 
+function resolveCategoryHeroPreset(cat: CategoryRecord, idx: number): string {
+  const nameLower = (cat.name || '').toLowerCase();
+  if (cat.id === '19216' || nameLower.includes('мясо')) return 'preset:meat';
+  if (cat.id === '19204' || nameLower.includes('рыба')) return 'preset:fish';
+  if (cat.id === '19211' || nameLower.includes('шашлык')) return 'preset:shashlyk';
+  if (cat.id === '20068' || nameLower.includes('пельмени')) return 'preset:dumplings';
+  if (cat.id === '38751' || nameLower.includes('фарш')) return 'preset:mince';
+  if (cat.id === '19203' || nameLower.includes('птиц')) return 'preset:poultry';
+  if (cat.id === '19205' || nameLower.includes('бакалея') || nameLower.includes('сыр')) return 'preset:cheese';
+  if (cat.id === '19219' || nameLower.includes('питомц') || nameLower.includes('животн')) return 'preset:pets';
+  const cycle = [
+    'preset:meat',
+    'preset:fish',
+    'preset:shashlyk',
+    'preset:dumplings',
+    'preset:mince',
+    'preset:poultry',
+    'preset:cheese',
+    'preset:pets',
+  ];
+  return cycle[idx % cycle.length];
+}
+
+function buildDefaultHeroSlides(
+  categories: CategoryRecord[],
+  settings: StoreSettingsRecord,
+): HeroSlideRecord[] {
+  const sortedCategories = [...categories].sort((a, b) => a.order - b.order);
+  const vacancySlide: HeroSlideRecord = {
+    id: 'slide-cafe-vacancy',
+    enabled: true,
+    order: 1,
+    eyebrow: 'Кафе «Пикник» · Вакансия',
+    title: 'Требуется сотрудник в кафе',
+    subtitle: [
+      'В связи с открытием кафе приглашаем сотрудника на зону выдачи.',
+      '',
+      '• График работы: 2/2',
+      '• Стабильная работа',
+      '• Дружный коллектив',
+      '• Опыт приветствуется, но не обязателен',
+      '',
+      'Подробности по телефону: 8 911 063 47 85',
+    ].join('\n'),
+    location: 'г. Кандалакша',
+    image: '/assets/piknik/cafe_vacancy.webp',
+    imageLayout: 'poster',
+    actionType: 'phone',
+    actionValue: '+79110634785',
+    ctaLabel: 'Позвонить: 8 911 063 47 85',
+  };
+
+  const partnerSlide: HeroSlideRecord = {
+    id: 'partner-edaknd',
+    enabled: true,
+    order: 2,
+    eyebrow: 'Партнёр «Пелемешка» · edaknd.ru',
+    title: 'Пельмени, бургеры, хот-доги и шаурма',
+    subtitle:
+      'Горячие пельмени, крафтовые бургеры, хот-доги, шаурма, купаты, закуски, морсы и десерты. Скидка 10% на самовывоз.',
+    location: 'г. Кандалакша, ул. Советская, д. 5',
+    image: 'preset:partner',
+    imageLayout: 'backdrop',
+    actionType: 'url',
+    actionValue: settings.partnerUrl || DEFAULT_SETTINGS.partnerUrl,
+    ctaLabel: 'Заказать на edaknd.ru',
+  };
+
+  const categorySlides: HeroSlideRecord[] = sortedCategories.map((cat, idx) => ({
+    id: `cat-slide-${cat.id}`,
+    enabled: true,
+    order: idx + 3,
+    eyebrow: 'Магазин «Пикник» · Раздел каталога',
+    title: cat.name,
+    subtitle:
+      cat.subtitle ||
+      'Свежие продукты и полуфабрикаты собственного производства с доставкой на дом.',
+    location: 'г. Кандалакша, ул. Советская, д. 5',
+    image: resolveCategoryHeroPreset(cat, idx),
+    imageLayout: 'backdrop',
+    actionType: 'category',
+    actionValue: cat.id,
+    ctaLabel: `Выбрать «${cat.name}»`,
+  }));
+
+  return [vacancySlide, partnerSlide, ...categorySlides];
+}
+
+function normalizeHeroSlideRecord(
+  raw: Partial<HeroSlideRecord>,
+  fallbackOrder: number,
+): HeroSlideRecord {
+  const actionType: HeroSlideRecord['actionType'] =
+    raw.actionType === 'category' ||
+    raw.actionType === 'url' ||
+    raw.actionType === 'phone' ||
+    raw.actionType === 'none'
+      ? raw.actionType
+      : 'none';
+  const imageLayout: HeroSlideRecord['imageLayout'] =
+    raw.imageLayout === 'poster' ? 'poster' : 'backdrop';
+  const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 140) : 'Акция магазина «Пикник»';
+  const id =
+    typeof raw.id === 'string' && raw.id.trim()
+      ? raw.id.trim().slice(0, 80)
+      : `slide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+  return {
+    id,
+    enabled: raw.enabled !== false,
+    order:
+      typeof raw.order === 'number' && Number.isFinite(raw.order) && raw.order > 0
+        ? Math.round(raw.order)
+        : fallbackOrder,
+    eyebrow:
+      typeof raw.eyebrow === 'string'
+        ? raw.eyebrow.trim().slice(0, 120)
+        : 'Магазин «Пикник»',
+    title,
+    subtitle:
+      typeof raw.subtitle === 'string' ? raw.subtitle.trim().slice(0, 1200) : '',
+    ...(typeof raw.location === 'string' && raw.location.trim()
+      ? { location: raw.location.trim().slice(0, 120) }
+      : {}),
+    image:
+      typeof raw.image === 'string' && raw.image.trim()
+        ? raw.image.trim().slice(0, 400)
+        : 'preset:meat',
+    imageLayout,
+    actionType,
+    actionValue:
+      typeof raw.actionValue === 'string' ? raw.actionValue.trim().slice(0, 400) : '',
+    ctaLabel:
+      typeof raw.ctaLabel === 'string' ? raw.ctaLabel.trim().slice(0, 80) : '',
+    ...(typeof raw.secondaryLabel === 'string' && raw.secondaryLabel.trim()
+      ? { secondaryLabel: raw.secondaryLabel.trim().slice(0, 80) }
+      : {}),
+    ...(typeof raw.secondaryUrl === 'string' && raw.secondaryUrl.trim()
+      ? { secondaryUrl: raw.secondaryUrl.trim().slice(0, 400) }
+      : {}),
+  };
+}
+
 function loadStore(): StoreDatabase {
   if (fs.existsSync(STORE_PATH)) {
     try {
       const raw = fs.readFileSync(STORE_PATH, 'utf-8');
       const parsed = JSON.parse(raw) as StoreDatabase;
       if (Array.isArray(parsed.categories) && Array.isArray(parsed.products)) {
+        const normalizedSettings = normalizeSettings(parsed.settings);
+        const heroSlides = Array.isArray(parsed.heroSlides)
+          ? parsed.heroSlides
+              .map((s, idx) => normalizeHeroSlideRecord(s, idx + 1))
+              .sort((a, b) => a.order - b.order)
+          : buildDefaultHeroSlides(parsed.categories, normalizedSettings);
         return {
           categories: parsed.categories,
           products: parsed.products.map((p) => ({
@@ -845,7 +1026,8 @@ function loadStore(): StoreDatabase {
             minOrder: typeof p.minOrder === 'number' && p.minOrder > 0 ? p.minOrder : p.unit === 'кг' ? 0.5 : 1,
           })),
           orders: Array.isArray(parsed.orders) ? parsed.orders : [],
-          settings: normalizeSettings(parsed.settings),
+          heroSlides,
+          settings: normalizedSettings,
           contest: normalizeContestConfig(parsed.contest),
           vkFeed: normalizeVkFeedConfig(parsed.vkFeed),
           phoneToTelegramChat: parsed.phoneToTelegramChat || {},
@@ -894,11 +1076,14 @@ function loadStore(): StoreDatabase {
   if (fs.existsSync(SEED_PATH)) {
     const seedRaw = fs.readFileSync(SEED_PATH, 'utf-8');
     const seed = JSON.parse(seedRaw) as Partial<StoreDatabase>;
+    const normalizedSettings = normalizeSettings(seed.settings);
+    const seedCategories = seed.categories || [];
     const initial: StoreDatabase = {
-      categories: seed.categories || [],
+      categories: seedCategories,
       products: seed.products || [],
       orders: seed.orders || [],
-      settings: normalizeSettings(seed.settings),
+      heroSlides: buildDefaultHeroSlides(seedCategories, normalizedSettings),
+      settings: normalizedSettings,
       contest: normalizeContestConfig(seed.contest),
       vkFeed: normalizeVkFeedConfig(seed.vkFeed),
       phoneToTelegramChat: {},
@@ -912,6 +1097,7 @@ function loadStore(): StoreDatabase {
     categories: [],
     products: [],
     orders: [],
+    heroSlides: buildDefaultHeroSlides([], { ...DEFAULT_SETTINGS }),
     settings: { ...DEFAULT_SETTINGS },
     contest: normalizeContestConfig(),
     vkFeed: normalizeVkFeedConfig(),
@@ -1661,7 +1847,7 @@ async function sendMaxOrderNotification(orderId: string): Promise<void> {
   );
 }
 
-// Notification-only VK Community sender (strictly text notifications, zero reports/keyboards)
+// VK Community order notifications (inline status buttons in DMs, plain text in group chats/alerts/reminders)
 function normalizeVkTokenRaw(raw?: string): string {
   if (!raw || typeof raw !== 'string') return '';
   return raw.trim().replace(/^["']+|["']+$/g, '').trim();
@@ -1762,6 +1948,9 @@ function htmlToVkPlainText(htmlText: string): string {
 type VkSendResult = {
   ok: boolean;
   peerId: string;
+  messageId?: number | null;
+  conversationMessageId?: number | null;
+  sentText?: string;
   errorCode?: number;
   errorMsg?: string;
   friendlyError?: string;
@@ -1805,6 +1994,7 @@ function formatVkSendError(peerId: string, code?: number, rawMsg?: string): stri
 async function sendVkCommunityMessageDetailed(
   peerId: string,
   htmlText: string,
+  keyboard?: VkInlineKeyboard | null,
 ): Promise<VkSendResult> {
   const token = getVkCommunityTokenInfo().token;
   const cleanPeer = normalizeVkPeerEntry(peerId || '');
@@ -1826,18 +2016,19 @@ async function sendVkCommunityMessageDetailed(
     };
   }
 
-  const message = htmlToVkPlainText(htmlText).trim();
+  const message = htmlToVkPlainText(htmlText).trim().slice(0, 4000);
   if (!message) {
     return { ok: false, peerId: cleanPeer, friendlyError: 'Пустое сообщение' };
   }
 
   try {
-    const params = new URLSearchParams();
-    params.set('peer_id', cleanPeer);
-    params.set('random_id', String(crypto.randomInt(1, 2147483647)));
-    params.set('message', message.slice(0, 4000));
-    params.set('access_token', token);
-    params.set('v', '5.199');
+    const params = buildVkMessagesSendParams({
+      peerId: cleanPeer,
+      message,
+      token,
+      randomId: crypto.randomInt(1, 2147483647),
+      explicitKeyboard: keyboard ?? null,
+    });
 
     const res = await fetch('https://api.vk.com/method/messages.send', {
       method: 'POST',
@@ -1857,7 +2048,9 @@ async function sendVkCommunityMessageDetailed(
       error?: { error_code?: number; error_msg?: string };
     };
     if (json.error) {
-      console.warn(`VK messages.send error (${cleanPeer}): ${json.error.error_code} ${json.error.error_msg}`);
+      console.warn(
+        `VK messages.send error (${cleanPeer}): ${json.error.error_code} ${sanitizeVkLogText(json.error.error_msg || '')}`,
+      );
       return {
         ok: false,
         peerId: cleanPeer,
@@ -1873,9 +2066,16 @@ async function sendVkCommunityMessageDetailed(
         friendlyError: `Пустой ответ VK API для ${cleanPeer}`,
       };
     }
-    return { ok: true, peerId: cleanPeer };
+    const { messageId, conversationMessageId } = extractVkSendResponseIds(json.response);
+    return {
+      ok: true,
+      peerId: cleanPeer,
+      messageId,
+      conversationMessageId,
+      sentText: message,
+    };
   } catch (err) {
-    console.error(`VK messages.send request failed (${cleanPeer}):`, err);
+    console.error(`VK messages.send request failed (${cleanPeer}):`, sanitizeVkLogText(String(err)));
     return {
       ok: false,
       peerId: cleanPeer,
@@ -1883,6 +2083,90 @@ async function sendVkCommunityMessageDetailed(
     };
   }
 }
+
+async function syncVkOrderMessages(order: OrderRecord): Promise<void> {
+  try {
+    const token = getVkCommunityTokenInfo().token;
+    if (!token) return;
+    const plainText = htmlToVkPlainText(buildTelegramOrderText(order)).trim();
+    await syncVkOrderMessagesForOrder({
+      order: { id: order.id, orderNumber: order.orderNumber, status: order.status },
+      token,
+      plainText,
+      vkMessagesStore,
+    });
+  } catch (err) {
+    console.warn('[VK] syncVkOrderMessages failed:', sanitizeVkLogText(String(err)));
+  }
+}
+
+const vkBotsLongPollRunner = new VkBotsLongPollRunner({
+  getToken: () => getVkCommunityTokenInfo().token,
+  onMessageEvent: async (eventObj) => {
+    await handleVkMessageEvent(eventObj, {
+      getToken: () => getVkCommunityTokenInfo().token,
+      getAllowedPeerIds: () => {
+        const db = loadStore();
+        return getVkNotifyConfig(db)?.adminPeerIds || [];
+      },
+      vkMessagesStore,
+      findOrderByRef: (ref: string) => {
+        const db = loadStore();
+        const found = db.orders.find((o) => o.orderNumber === ref || o.id === ref);
+        return found
+          ? { id: found.id, orderNumber: found.orderNumber, status: found.status }
+          : null;
+      },
+      applyOrderStatusChange: async ({ orderId, nextStatus }) => {
+        const db = loadStore();
+        const idx = db.orders.findIndex((o) => o.id === orderId);
+        if (idx === -1) return null;
+
+        const nowIso = new Date().toISOString();
+        const prevStatus = db.orders[idx].status;
+        db.orders[idx].status = nextStatus;
+        db.orders[idx].statusUpdatedAt = nowIso;
+        if (nextStatus === 'Выполнен' || nextStatus === 'Завершён') {
+          db.orders[idx].trackingFinished = true;
+          db.orders[idx].trackingFinishedAt = nowIso;
+        }
+        saveStore(db);
+        const updatedOrder = db.orders[idx];
+        broadcastOrderUpdate(updatedOrder.id);
+
+        await Promise.allSettled([
+          syncTelegramOrderMessages(updatedOrder),
+          prevStatus !== nextStatus
+            ? notifyCustomerOrderStatusChange(updatedOrder)
+            : Promise.resolve(),
+          prevStatus !== nextStatus && nextStatus === 'Отменён'
+            ? Promise.allSettled([
+                sendMaxCancellationAlert(updatedOrder, 'admin'),
+                sendVkCancellationAlert(updatedOrder, 'admin'),
+              ])
+            : Promise.resolve(),
+        ]);
+
+        return {
+          order: {
+            id: updatedOrder.id,
+            orderNumber: updatedOrder.orderNumber,
+            status: updatedOrder.status,
+          },
+          prevStatus,
+        };
+      },
+      renderOrderPlainText: (orderSummary) => {
+        const db = loadStore();
+        const fullOrder = db.orders.find((o) => o.id === orderSummary.id);
+        if (!fullOrder) {
+          return `ПИКНИК · Заказ ${orderSummary.orderNumber}\n📌 Статус: ${getStatusBadge(orderSummary.status)}`;
+        }
+        return htmlToVkPlainText(buildTelegramOrderText(fullOrder)).trim();
+      },
+    });
+  },
+});
 
 async function sendVkOrderNotification(orderId: string): Promise<void> {
   const db = loadStore();
@@ -1941,9 +2225,38 @@ async function sendVkOrderNotification(orderId: string): Promise<void> {
   }
 
   const text = buildTelegramOrderText(order);
+  const dmKeyboard = buildVkOrderKeyboard(order);
   const results = await Promise.all(
-    vkCfg.adminPeerIds.map((peerId) => sendVkCommunityMessageDetailed(peerId, text)),
+    vkCfg.adminPeerIds.map((peerId) => {
+      const keyboard = isVkPrivatePeerId(peerId) ? dmKeyboard : undefined;
+      return sendVkCommunityMessageDetailed(peerId, text, keyboard);
+    }),
   );
+
+  for (const res of results) {
+    if (res.ok && isVkPrivatePeerId(res.peerId)) {
+      try {
+        vkMessagesStore.upsertMessage({
+          orderNumber: order.orderNumber,
+          peerId: res.peerId,
+          messageId: res.messageId ?? null,
+          conversationMessageId: res.conversationMessageId ?? null,
+          text: res.sentText || htmlToVkPlainText(text).trim(),
+        });
+      } catch (err) {
+        console.warn('[VK] Failed to store vk_messages row:', sanitizeVkLogText(String(err)));
+      }
+    }
+  }
+
+  const latestOrder = loadStore().orders.find((o) => o.id === order.id);
+  if (
+    latestOrder &&
+    (latestOrder.status !== order.status || latestOrder.total !== order.total)
+  ) {
+    await syncVkOrderMessages(latestOrder);
+  }
+
   const succeeded = results.filter((r) => r.ok).map((r) => r.peerId);
   const failed = results
     .filter((r) => !r.ok)
@@ -3023,6 +3336,7 @@ async function processTelegramCallbackQuery(
       }),
     }),
     updatedOrder ? syncTelegramOrderMessages(updatedOrder) : Promise.resolve(),
+    updatedOrder ? syncVkOrderMessages(updatedOrder) : Promise.resolve(),
   ]);
 }
 
@@ -3232,7 +3546,10 @@ async function processTelegramTextMessage(
       saveStore(db);
       const updatedOrder = db.orders[idx];
       broadcastOrderUpdate(updatedOrder.id);
-      await syncTelegramOrderMessages(updatedOrder);
+      await Promise.allSettled([
+        syncTelegramOrderMessages(updatedOrder),
+        syncVkOrderMessages(updatedOrder),
+      ]);
       if (oldTotal !== updatedOrder.total) {
         void notifyCustomerPriceChange(updatedOrder, oldTotal);
       }
@@ -4374,10 +4691,15 @@ async function startServer() {
   app.get('/api/store', (_req, res) => {
     const db = loadStore();
     const sortedCategories = [...db.categories].sort((a, b) => a.order - b.order);
+    const settings = normalizeSettings(db.settings);
+    const sortedHeroSlides = [...(db.heroSlides || buildDefaultHeroSlides(sortedCategories, settings))].sort(
+      (a, b) => a.order - b.order,
+    );
     res.json({
       categories: sortedCategories,
       products: db.products,
-      settings: normalizeSettings(db.settings),
+      heroSlides: sortedHeroSlides,
+      settings,
       contest: sanitizePublicContest(db.contest),
     });
   });
@@ -4667,7 +4989,7 @@ async function startServer() {
     res.json({ ok: true, sentTo });
   });
 
-  // --- Notification-only VK Community endpoints ---
+  // --- VK Community Notifications + Interactive DM Buttons ---
   const buildVkNotificationsPayload = (db: StoreDatabase) => {
     const tokenInfo = getVkCommunityTokenInfo();
     const envChatIds = parseVkPeerIdList(process.env.VK_ADMIN_CHAT_ID);
@@ -4679,6 +5001,7 @@ async function startServer() {
       effectivePeerIds,
       vkNotifyNewOrders: normalizeSettings(db.settings).vkNotifyNewOrders,
       diagnostics: db.vkNotifyDiagnostics || null,
+      longPollStatus: vkBotsLongPollRunner.getStatus(),
       tokenInfo: {
         hasToken: tokenInfo.hasToken,
         maskedToken: tokenInfo.maskedToken,
@@ -4722,17 +5045,24 @@ async function startServer() {
       saveStore(db);
     }
 
+    let tokenChanged = false;
     if (body.clearToken === true) {
       const auth = loadAuthConfig();
       delete auth.vkCommunityToken;
       saveAuthConfig(auth);
+      tokenChanged = true;
     } else if (typeof body.vkCommunityToken === 'string' && body.vkCommunityToken.trim()) {
       const cleanToken = normalizeVkTokenRaw(body.vkCommunityToken).slice(0, 512);
       if (cleanToken) {
         const auth = loadAuthConfig();
         auth.vkCommunityToken = cleanToken;
         saveAuthConfig(auth);
+        tokenChanged = true;
       }
+    }
+
+    if (tokenChanged) {
+      vkBotsLongPollRunner.notifyConfigChanged();
     }
 
     res.json(buildVkNotificationsPayload(loadStore()));
@@ -6319,6 +6649,135 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // Hero Slides CRUD (Admin only)
+  app.post('/api/hero-slides', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const body = (req.body || {}) as Partial<HeroSlideRecord>;
+    if (!body.title || !String(body.title).trim()) {
+      res.status(400).json({ error: 'Заголовок слайда обязателен' });
+      return;
+    }
+    const existing = db.heroSlides || [];
+    const maxOrder = existing.reduce((m, s) => Math.max(m, s.order), 0);
+    const created = normalizeHeroSlideRecord(
+      {
+        ...body,
+        id: `slide_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        order:
+          typeof body.order === 'number' && Number.isFinite(body.order) && body.order > 0
+            ? body.order
+            : maxOrder + 1,
+      },
+      maxOrder + 1,
+    );
+    db.heroSlides = [...existing, created].sort((a, b) => a.order - b.order);
+    saveStore(db);
+    res.status(201).json(created);
+  });
+
+  app.put('/api/hero-slides/reorder', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const { orderedIds } = (req.body || {}) as { orderedIds?: unknown };
+    if (!Array.isArray(orderedIds)) {
+      res.status(400).json({ error: 'Передайте orderedIds' });
+      return;
+    }
+    const current = db.heroSlides || [];
+    const orderMap = new Map<string, number>();
+    orderedIds.forEach((id, idx) => {
+      if (typeof id === 'string') orderMap.set(id, idx + 1);
+    });
+    let nextOrder = orderMap.size + 1;
+    db.heroSlides = current
+      .map((slide) => {
+        const assigned = orderMap.get(slide.id);
+        return {
+          ...slide,
+          order: assigned ?? nextOrder++,
+        };
+      })
+      .sort((a, b) => a.order - b.order);
+    saveStore(db);
+    res.json(db.heroSlides);
+  });
+
+  app.post('/api/hero-slides/sync-categories', requireAdmin, (_req, res) => {
+    const db = loadStore();
+    const existing = db.heroSlides || [];
+    const settings = normalizeSettings(db.settings);
+    const sortedCats = [...db.categories].sort((a, b) => a.order - b.order);
+    const existingCatTargets = new Set(
+      existing.filter((s) => s.actionType === 'category').map((s) => s.actionValue),
+    );
+    let maxOrder = existing.reduce((m, s) => Math.max(m, s.order), 0);
+    const added: HeroSlideRecord[] = [];
+    sortedCats.forEach((cat, idx) => {
+      if (!existingCatTargets.has(cat.id)) {
+        maxOrder += 1;
+        added.push({
+          id: `cat-slide-${cat.id}`,
+          enabled: true,
+          order: maxOrder,
+          eyebrow: 'Магазин «Пикник» · Раздел каталога',
+          title: cat.name,
+          subtitle:
+            cat.subtitle ||
+            'Свежие продукты и полуфабрикаты собственного производства с доставкой на дом.',
+          location: 'г. Кандалакша, ул. Советская, д. 5',
+          image: resolveCategoryHeroPreset(cat, idx),
+          imageLayout: 'backdrop',
+          actionType: 'category',
+          actionValue: cat.id,
+          ctaLabel: `Выбрать «${cat.name}»`,
+        });
+      }
+    });
+    db.heroSlides = [...existing, ...added].sort((a, b) => a.order - b.order);
+    if (db.heroSlides.length === 0) {
+      db.heroSlides = buildDefaultHeroSlides(sortedCats, settings);
+    }
+    saveStore(db);
+    res.json({ addedCount: added.length, heroSlides: db.heroSlides });
+  });
+
+  app.put('/api/hero-slides/:id', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const list = db.heroSlides || [];
+    const idx = list.findIndex((s) => s.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Слайд не найден' });
+      return;
+    }
+    const current = list[idx];
+    const body = (req.body || {}) as Partial<HeroSlideRecord>;
+    const updated = normalizeHeroSlideRecord(
+      {
+        ...current,
+        ...body,
+        id: current.id,
+      },
+      current.order,
+    );
+    list[idx] = updated;
+    db.heroSlides = list.sort((a, b) => a.order - b.order);
+    saveStore(db);
+    res.json(updated);
+  });
+
+  app.delete('/api/hero-slides/:id', requireAdmin, (req, res) => {
+    const db = loadStore();
+    const list = db.heroSlides || [];
+    if (!list.some((s) => s.id === req.params.id)) {
+      res.status(404).json({ error: 'Слайд не найден' });
+      return;
+    }
+    db.heroSlides = list
+      .filter((s) => s.id !== req.params.id)
+      .map((s, idx) => ({ ...s, order: idx + 1 }));
+    saveStore(db);
+    res.json({ ok: true });
+  });
+
   // Products CRUD (Admin only)
   app.post('/api/products', requireAdmin, (req, res) => {
     const db = loadStore();
@@ -6931,7 +7390,10 @@ async function startServer() {
     db.orders[idx].trackingFinishedAt = nowIso;
     saveStore(db);
     broadcastOrderUpdate(db.orders[idx].id);
-    await syncTelegramOrderMessages(db.orders[idx]);
+    await Promise.allSettled([
+      syncTelegramOrderMessages(db.orders[idx]),
+      syncVkOrderMessages(db.orders[idx]),
+    ]);
     if (
       prevStatus !== db.orders[idx].status &&
       (db.orders[idx].status === 'Выполнен' || db.orders[idx].status === 'Завершён')
@@ -6973,12 +7435,13 @@ async function startServer() {
     saveStore(db);
     broadcastOrderUpdate(db.orders[idx].id);
 
-    // Send separate alerts to Telegram & MAX admins, and update the original Telegram order card
+    // Send separate alerts to Telegram, MAX & VK admins, and update existing Telegram & VK order cards
     await Promise.allSettled([
       sendTelegramCustomerCancellationAlert(db.orders[idx]),
       sendMaxCancellationAlert(db.orders[idx], 'customer'),
       sendVkCancellationAlert(db.orders[idx], 'customer'),
       syncTelegramOrderMessages(db.orders[idx]),
+      syncVkOrderMessages(db.orders[idx]),
     ]);
     void notifyCustomerOrderStatusChange(db.orders[idx]);
 
@@ -7302,7 +7765,10 @@ async function startServer() {
     if (changed) {
       saveStore(db);
       broadcastOrderUpdate(db.orders[idx].id);
-      await syncTelegramOrderMessages(db.orders[idx]);
+      await Promise.allSettled([
+        syncTelegramOrderMessages(db.orders[idx]),
+        syncVkOrderMessages(db.orders[idx]),
+      ]);
       if (status && status !== prevStatus) {
         void notifyCustomerOrderStatusChange(db.orders[idx]);
         if (status === 'Отменён') {
@@ -7411,6 +7877,7 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Piknik51 server running on http://0.0.0.0:${PORT}`);
     startTelegramCallbackPoller();
+    vkBotsLongPollRunner.start();
     startDailyTelegramReportScheduler();
     startMaxOrderReminderScheduler();
   });

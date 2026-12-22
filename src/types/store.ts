@@ -6,6 +6,26 @@ export interface Category {
   order: number;
 }
 
+export type HeroSlideActionType = 'category' | 'url' | 'phone' | 'none';
+export type HeroSlideImageLayout = 'backdrop' | 'poster';
+
+export interface HeroSlide {
+  id: string;
+  enabled: boolean;
+  order: number;
+  eyebrow: string;
+  title: string;
+  subtitle: string;
+  location?: string;
+  image: string;
+  imageLayout?: HeroSlideImageLayout;
+  actionType: HeroSlideActionType;
+  actionValue: string;
+  ctaLabel: string;
+  secondaryLabel?: string;
+  secondaryUrl?: string;
+}
+
 export interface ProductVariant {
   id: string;
   label: string;

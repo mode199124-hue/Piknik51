@@ -1,147 +1,224 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, ChevronLeft, ChevronRight, MapPin } from 'lucide-react';
+import { ArrowRight, ChevronLeft, ChevronRight, MapPin, Phone } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Category,
   DEFAULT_STORE_SETTINGS,
+  HeroSlide,
   Product,
   STORE_INFO,
   StoreSettings,
   formatPrice,
+  phoneToTelHref,
   safeExternalHttpUrl,
 } from '../types/store';
 import { ResilientImage } from './ResilientImage';
-import partnerFastfoodHero from '../assets/images/partner_fastfood_hero_1795770680718.jpg';
-import heroSlideMeat from '../assets/images/hero_slide_meat_1795875496856.jpg';
-import heroSlideFish from '../assets/images/hero_slide_fish_1795875496507.jpg';
-import heroSlideDumplings from '../assets/images/hero_slide_dumplings_1795875497871.jpg';
-import heroSlideShashlyk from '../assets/images/hero_slide_shashlyk_1795875497241.jpg';
-import heroSlideMince from '../assets/images/hero_slide_mince_1795878708933.jpg';
-import heroSlidePoultry from '../assets/images/hero_slide_poultry_1795878709316.jpg';
-import heroSlideCheese from '../assets/images/hero_slide_cheese_1795878708839.jpg';
-import heroSlidePets from '../assets/images/hero_slide_pets_1795878710079.jpg';
+import { resolveHeroSlideImage } from '../lib/heroSlideAssets';
 
 interface HeroCategorySliderProps {
   categories: Category[];
   products?: Product[];
+  slides?: HeroSlide[];
   settings?: StoreSettings;
   isPwaInstalled?: boolean;
   onSelectCategory: (categoryId: string) => void;
 }
 
-const SLIDE_INTERVAL_MS = 4500;
+const SLIDE_INTERVAL_MS = 5500;
 
 export function HeroCategorySlider({
   categories,
+  slides,
   settings,
   isPwaInstalled = false,
   onSelectCategory,
 }: HeroCategorySliderProps) {
   const [activeIndex, setActiveIndex] = useState(0);
+  const [isHovered, setIsHovered] = useState(false);
   const cfg = settings || DEFAULT_STORE_SETTINGS;
   const partnerUrl = safeExternalHttpUrl(cfg.partnerUrl, DEFAULT_STORE_SETTINGS.partnerUrl);
 
-  const partnerSlide: Category & { isPartner: boolean; eyebrow: string; location: string; deliveryNote: string } = {
-    id: 'partner-edaknd',
-    name: 'Пельмени, бургеры, хот-доги и шаурма',
-    eyebrow: 'Партнёр «Пелемешка» · edaknd.ru',
-    location: 'г. Кандалакша, ул. Советская, д. 5',
-    deliveryNote: `Бесплатная доставка от ${formatPrice(cfg.freeDeliveryFrom)}`,
-    subtitle:
-      'Горячие пельмени, крафтовые бургеры, хот-доги, шаурма, купаты, закуски, морсы и десерты. Скидка 10% на самовывоз.',
-    image: partnerFastfoodHero,
-    isPartner: true,
-    order: 0,
-  };
-
-  const rawCategories: Array<
-    Category & { isPartner?: boolean; eyebrow?: string; location?: string; deliveryNote?: string }
-  > =
-    categories.length > 0
-      ? categories.map((cat, idx) => {
-          let img = heroSlideMeat;
-          const nameLower = cat.name.toLowerCase();
-          if (cat.id === '19216' || nameLower.includes('мясо')) img = heroSlideMeat;
-          else if (cat.id === '19204' || nameLower.includes('рыба')) img = heroSlideFish;
-          else if (cat.id === '19211' || nameLower.includes('шашлык')) img = heroSlideShashlyk;
-          else if (cat.id === '20068' || nameLower.includes('пельмени')) img = heroSlideDumplings;
-          else if (cat.id === '38751' || nameLower.includes('фарш')) img = heroSlideMince;
-          else if (cat.id === '19203' || nameLower.includes('птиц')) img = heroSlidePoultry;
-          else if (cat.id === '19205' || nameLower.includes('бакалея') || nameLower.includes('сыр')) img = heroSlideCheese;
-          else if (cat.id === '19219' || nameLower.includes('питомц') || nameLower.includes('животн')) img = heroSlidePets;
-          else {
-            const cycle = [heroSlideMeat, heroSlideFish, heroSlideShashlyk, heroSlideDumplings, heroSlideMince, heroSlidePoultry, heroSlideCheese, heroSlidePets];
-            img = cycle[idx % cycle.length];
-          }
-          return { ...cat, image: img };
-        })
+  const fallbackSlides: HeroSlide[] = [
+    {
+      id: 'slide-cafe-vacancy',
+      enabled: true,
+      order: 1,
+      eyebrow: 'Кафе «Пикник» · Вакансия',
+      title: 'Требуется сотрудник в кафе',
+      subtitle: [
+        'В связи с открытием кафе приглашаем сотрудника на зону выдачи.',
+        '',
+        '• График работы: 2/2',
+        '• Стабильная работа',
+        '• Дружный коллектив',
+        '• Опыт приветствуется, но не обязателен',
+        '',
+        'Подробности по телефону: 8 911 063 47 85',
+      ].join('\n'),
+      location: 'г. Кандалакша',
+      image: '/assets/piknik/cafe_vacancy.webp',
+      imageLayout: 'poster',
+      actionType: 'phone',
+      actionValue: '+79110634785',
+      ctaLabel: 'Позвонить: 8 911 063 47 85',
+    },
+    {
+      id: 'partner-edaknd',
+      enabled: true,
+      order: 2,
+      eyebrow: 'Партнёр «Пелемешка» · edaknd.ru',
+      title: 'Пельмени, бургеры, хот-доги и шаурма',
+      subtitle:
+        'Горячие пельмени, крафтовые бургеры, хот-доги, шаурма, купаты, закуски, морсы и десерты. Скидка 10% на самовывоз.',
+      location: 'г. Кандалакша, ул. Советская, д. 5',
+      image: 'preset:partner',
+      imageLayout: 'backdrop',
+      actionType: 'url',
+      actionValue: partnerUrl,
+      ctaLabel: 'Заказать на edaknd.ru',
+    },
+    ...(categories.length > 0
+      ? categories.map((cat, idx) => ({
+          id: `cat-slide-${cat.id}`,
+          enabled: true,
+          order: idx + 3,
+          eyebrow: 'Магазин «Пикник» · Раздел каталога',
+          title: cat.name,
+          subtitle:
+            cat.subtitle ||
+            'Свежие продукты и полуфабрикаты собственного производства с доставкой на дом.',
+          location: 'г. Кандалакша, ул. Советская, д. 5',
+          image: resolveHeroSlideImage(undefined, cat.name),
+          imageLayout: 'backdrop' as const,
+          actionType: 'category' as const,
+          actionValue: cat.id,
+          ctaLabel: `Выбрать «${cat.name}»`,
+        }))
       : [
           {
             id: '19216',
-            name: 'Мясо и северная рыба',
+            enabled: true,
+            order: 3,
+            eyebrow: 'Магазин «Пикник» · Раздел каталога',
+            title: 'Мясо и северная рыба',
             subtitle: 'Доставка свежих продуктов по г. Кандалакша в день заказа',
-            image: heroSlideMeat,
-            order: 1,
+            location: 'г. Кандалакша, ул. Советская, д. 5',
+            image: 'preset:meat',
+            imageLayout: 'backdrop' as const,
+            actionType: 'category' as const,
+            actionValue: '19216',
+            ctaLabel: 'Выбрать «Мясо и северная рыба»',
           },
-        ];
+        ]),
+  ];
 
-  const safeCategories: Array<
-    Category & { isPartner?: boolean; eyebrow?: string; location?: string; deliveryNote?: string }
-  > = [partnerSlide, ...rawCategories];
+  const sourceSlides =
+    slides && slides.length > 0
+      ? [...slides].filter((s) => s.enabled !== false).sort((a, b) => a.order - b.order)
+      : fallbackSlides;
 
-  const currentIdx = activeIndex % safeCategories.length;
-  const activeCat = safeCategories[currentIdx];
+  const hasSlides = sourceSlides.length > 0;
+  const currentIdx = hasSlides ? activeIndex % sourceSlides.length : 0;
+  const activeSlide = hasSlides ? sourceSlides[currentIdx] : null;
 
   useEffect(() => {
-    if (safeCategories.length <= 1) return;
+    if (sourceSlides.length <= 1 || isHovered) return;
 
     const timer = window.setTimeout(() => {
-      setActiveIndex((prev) => (prev + 1) % safeCategories.length);
+      setActiveIndex((prev) => (prev + 1) % sourceSlides.length);
     }, SLIDE_INTERVAL_MS);
 
     return () => window.clearTimeout(timer);
-  }, [activeIndex, safeCategories.length]);
+  }, [activeIndex, sourceSlides.length, isHovered]);
 
   const handlePrev = () => {
-    setActiveIndex((prev) => (prev - 1 + safeCategories.length) % safeCategories.length);
+    if (!hasSlides) return;
+    setActiveIndex((prev) => (prev - 1 + sourceSlides.length) % sourceSlides.length);
   };
 
   const handleNext = () => {
-    setActiveIndex((prev) => (prev + 1) % safeCategories.length);
+    if (!hasSlides) return;
+    setActiveIndex((prev) => (prev + 1) % sourceSlides.length);
   };
 
-  const handleGoToCategory = (cat: (typeof safeCategories)[number]) => {
-    if (cat.id === 'partner-edaknd' || cat.isPartner) {
-      window.open(partnerUrl, '_blank', 'noopener,noreferrer');
+  const handleSlideAction = (slide: HeroSlide) => {
+    if (slide.actionType === 'url') {
+      const safeUrl = safeExternalHttpUrl(slide.actionValue, partnerUrl);
+      window.open(safeUrl, '_blank', 'noopener,noreferrer');
       return;
     }
-    onSelectCategory(cat.id);
-    const el = document.getElementById('catalog');
-    if (el) el.scrollIntoView({ behavior: 'smooth' });
+    if (slide.actionType === 'phone') {
+      window.location.href = phoneToTelHref(slide.actionValue || cfg.phone);
+      return;
+    }
+    if (slide.actionType === 'category' && slide.actionValue) {
+      onSelectCategory(slide.actionValue);
+      const el = document.getElementById('catalog');
+      if (el) el.scrollIntoView({ behavior: 'smooth' });
+    }
   };
 
   const pad2 = (n: number) => String(n).padStart(2, '0');
 
+  if (!activeSlide) {
+    if (isPwaInstalled) return null;
+    return (
+      <section className="bg-[#0C0D0D] text-white border-b border-white/10">
+        <div className="max-w-[1200px] mx-auto px-4 sm:px-6 lg:px-8 py-3 sm:py-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+            {STORE_INFO.addresses.map((addr) => (
+              <div
+                key={addr.id}
+                className="flex items-center gap-3 rounded-lg border border-white/10 bg-[#141615] px-4 py-2.5 sm:px-5 sm:py-3"
+              >
+                <div className="w-8 h-8 rounded-lg bg-[#FACC15]/15 border border-[#FACC15]/35 flex items-center justify-center text-[#FACC15] shrink-0">
+                  <MapPin className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-white/55">
+                    г. Кандалакша · Магазин «Пикник»
+                  </div>
+                  <div className="font-display text-base sm:text-lg font-bold text-[#FACC15] tracking-tight leading-snug">
+                    {addr.shortStreet}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  const resolvedImg = resolveHeroSlideImage(activeSlide.image, activeSlide.title);
+  const isPosterMode = activeSlide.imageLayout === 'poster';
+  const showPrimaryCta =
+    activeSlide.actionType !== 'none' && Boolean(activeSlide.ctaLabel?.trim() || activeSlide.actionValue);
+
   return (
     <section
       className="bg-[#0C0D0D] text-white border-b border-white/10"
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
     >
-      {/* Full-bleed atmospheric slide hero matching reference layout */}
+      {/* Full-bleed atmospheric slide hero */}
       <div className="relative overflow-hidden border-b border-white/10">
         {/* Background Photo */}
         <AnimatePresence mode="wait">
           <motion.div
-            key={activeCat.id}
+            key={`${activeSlide.id}_${isPosterMode ? 'poster' : 'bg'}`}
             initial={{ opacity: 0.2, scale: 1.03 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0.2 }}
-            transition={{ duration: 0.5, ease: 'easeOut' }}
-            className="absolute inset-0 pointer-events-none"
+            transition={{ duration: 0.45, ease: 'easeOut' }}
+            className={`absolute inset-0 pointer-events-none ${
+              isPosterMode ? 'opacity-25 blur-xl scale-110' : ''
+            }`}
           >
             <ResilientImage
-              src={activeCat.image || STORE_INFO.heroFallback}
-              alt={activeCat.name}
-              fallbackLabel={activeCat.name}
+              src={resolvedImg || STORE_INFO.heroFallback}
+              alt={activeSlide.title}
+              fallbackLabel={activeSlide.title}
               className="w-full h-full object-cover object-center"
             />
           </motion.div>
@@ -150,7 +227,11 @@ export function HeroCategorySlider({
         {/* Dark vignette overlays so text stays crisp over any photo */}
         <div
           aria-hidden="true"
-          className="absolute inset-0 bg-gradient-to-r from-[#0C0D0D] via-[#0C0D0D]/80 to-[#0C0D0D]/35 pointer-events-none"
+          className={`absolute inset-0 pointer-events-none ${
+            isPosterMode
+              ? 'bg-gradient-to-r from-[#0C0D0D]/95 via-[#0C0D0D]/88 to-[#0C0D0D]/75'
+              : 'bg-gradient-to-r from-[#0C0D0D] via-[#0C0D0D]/80 to-[#0C0D0D]/35'
+          }`}
         />
         <div
           aria-hidden="true"
@@ -158,66 +239,86 @@ export function HeroCategorySlider({
         />
 
         {/* Foreground Slide Copy & Controls */}
-        <div className="relative z-10 max-w-[1200px] mx-auto px-4 sm:px-6 lg:px-8 pt-12 pb-8 sm:pt-16 sm:pb-10 lg:pt-20 lg:pb-12">
-          <div className="max-w-2xl">
-            <AnimatePresence mode="wait">
-              <motion.div
-                key={activeCat.id}
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -8 }}
-                transition={{ duration: 0.3, ease: 'easeOut' }}
-                className="space-y-4"
-              >
+        <div className="relative z-10 max-w-[1200px] mx-auto px-4 sm:px-6 lg:px-8 pt-10 pb-8 sm:pt-14 sm:pb-10 lg:pt-16 lg:pb-12">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={activeSlide.id}
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.3, ease: 'easeOut' }}
+              className={
+                isPosterMode
+                  ? 'grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_310px] lg:grid-cols-[minmax(0,1fr)_360px] gap-6 lg:gap-10 items-center'
+                  : 'max-w-2xl'
+              }
+            >
+              <div className="space-y-4">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-medium">
                   <span className="text-[#FACC15] font-semibold">
-                    {activeCat.eyebrow || `Магазин «Пикник» · Раздел каталога`}
+                    {activeSlide.eyebrow || 'Магазин «Пикник»'}
                   </span>
-                  <span className="inline-flex items-center gap-1 text-white/65">
-                    <MapPin className="w-3.5 h-3.5 text-[#FACC15]/80 shrink-0" />
-                    <span>{activeCat.location || 'г. Кандалакша, ул. Советская, д. 5'}</span>
-                  </span>
+                  {(activeSlide.location || !isPosterMode) && (
+                    <span className="inline-flex items-center gap-1 text-white/65">
+                      <MapPin className="w-3.5 h-3.5 text-[#FACC15]/80 shrink-0" />
+                      <span>{activeSlide.location || 'г. Кандалакша, ул. Советская, д. 5'}</span>
+                    </span>
+                  )}
                 </div>
 
                 <h1
                   className="font-display text-white font-bold tracking-tight leading-[1.08]"
                   style={{
-                    fontSize: 'clamp(1.9rem, 4vw, 3.25rem)',
+                    fontSize: 'clamp(1.8rem, 3.8vw, 3.1rem)',
                     textWrap: 'balance',
                   }}
                 >
-                  {activeCat.name}
+                  {activeSlide.title}
                 </h1>
 
-                <p className="text-sm sm:text-base text-white/80 leading-relaxed max-w-[52ch]">
-                  {activeCat.subtitle ||
-                    'Свежие продукты и полуфабрикаты собственного производства с доставкой на дом.'}
-                </p>
+                {activeSlide.subtitle && (
+                  <p className="text-sm sm:text-base text-white/85 leading-relaxed max-w-[54ch] whitespace-pre-line">
+                    {activeSlide.subtitle}
+                  </p>
+                )}
 
-                <div className="flex flex-wrap items-center gap-x-5 gap-y-3 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => handleGoToCategory(activeCat)}
-                    className="inline-flex items-center justify-center gap-2 px-5 py-3 min-h-[44px] rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] active:scale-[0.98] transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15]"
-                  >
-                    <span>
-                      {activeCat.isPartner
-                        ? 'Заказать на edaknd.ru'
-                        : `Выбрать «${activeCat.name}»`}
-                    </span>
-                    <ArrowRight className="w-4 h-4 shrink-0" strokeWidth={2.2} />
-                  </button>
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-3 pt-1">
+                  {showPrimaryCta && (
+                    <button
+                      type="button"
+                      onClick={() => handleSlideAction(activeSlide)}
+                      className="inline-flex items-center justify-center gap-2 px-5 py-3 min-h-[44px] rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] active:scale-[0.98] transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15]"
+                    >
+                      {activeSlide.actionType === 'phone' && (
+                        <Phone className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                      )}
+                      <span>
+                        {activeSlide.ctaLabel ||
+                          (activeSlide.actionType === 'url'
+                            ? 'Подробнее'
+                            : activeSlide.actionType === 'phone'
+                              ? 'Позвонить'
+                              : `Выбрать «${activeSlide.title}»`)}
+                      </span>
+                      {activeSlide.actionType !== 'phone' && (
+                        <ArrowRight className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                      )}
+                    </button>
+                  )}
 
-                  {activeCat.isPartner ? (
+                  {activeSlide.actionType === 'url' ? (
                     <a
-                      href={partnerUrl}
+                      href={safeExternalHttpUrl(activeSlide.actionValue, partnerUrl)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="text-xs sm:text-sm font-medium text-white/85 underline underline-offset-4 decoration-white/35 hover:text-[#FACC15] hover:decoration-[#FACC15] transition-colors"
                     >
-                      {activeCat.deliveryNote}
+                      {activeSlide.secondaryLabel ||
+                        (cfg.freeDeliveryFrom > 0
+                          ? `Бесплатная доставка от ${formatPrice(cfg.freeDeliveryFrom)}`
+                          : 'Открыть сайт')}
                     </a>
-                  ) : (
+                  ) : activeSlide.actionType === 'category' ? (
                     <a
                       href="#delivery"
                       className="text-xs sm:text-sm font-medium text-white/85 underline underline-offset-4 decoration-white/35 hover:text-[#FACC15] hover:decoration-[#FACC15] transition-colors"
@@ -226,60 +327,79 @@ export function HeroCategorySlider({
                         ? `Бесплатная доставка от ${formatPrice(cfg.freeDeliveryFrom)}`
                         : 'Доставка по городу'}
                     </a>
-                  )}
+                  ) : null}
                 </div>
-              </motion.div>
-            </AnimatePresence>
-          </div>
+              </div>
+
+              {isPosterMode && (
+                <div className="w-full max-w-[300px] md:max-w-none mx-auto">
+                  <div className="rounded-2xl overflow-hidden border border-white/15 bg-[#171918] shadow-2xl">
+                    <ResilientImage
+                      src={resolvedImg || STORE_INFO.heroFallback}
+                      alt={activeSlide.title}
+                      fallbackLabel={activeSlide.title}
+                      className="w-full h-auto max-h-[370px] object-contain block mx-auto"
+                    />
+                  </div>
+                </div>
+              )}
+            </motion.div>
+          </AnimatePresence>
 
           {/* Bottom Controls Bar: Pill Dots Left, Arrows + 01 / NN Counter Right */}
-          <div className="mt-8 sm:mt-10 pt-2 flex items-center justify-between gap-4">
-            <div className="flex items-center gap-1.5 flex-wrap" role="tablist" aria-label="Слайды категорий">
-              {safeCategories.map((cat, idx) => {
-                const isActive = idx === currentIdx;
-                return (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={isActive}
-                    aria-label={cat.name}
-                    title={cat.name}
-                    onClick={() => setActiveIndex(idx)}
-                    className={`h-1.5 rounded-full transition-all duration-300 cursor-pointer ${
-                      isActive
-                        ? 'w-6 bg-[#FACC15]'
-                        : 'w-1.5 bg-white/30 hover:bg-white/60'
-                    }`}
-                  />
-                );
-              })}
-            </div>
-
-            <div className="flex items-center gap-3 shrink-0">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handlePrev}
-                  aria-label="Предыдущий слайд"
-                  className="w-9 h-9 rounded-lg border border-white/15 bg-[#171918]/90 flex items-center justify-center text-white hover:border-[#FACC15]/60 hover:text-[#FACC15] transition-colors cursor-pointer"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleNext}
-                  aria-label="Следующий слайд"
-                  className="w-9 h-9 rounded-lg border border-white/15 bg-[#171918]/90 flex items-center justify-center text-white hover:border-[#FACC15]/60 hover:text-[#FACC15] transition-colors cursor-pointer"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
+          {sourceSlides.length > 1 && (
+            <div className="mt-7 sm:mt-9 pt-2 flex items-center justify-between gap-4">
+              <div
+                className="flex items-center gap-1.5 flex-wrap"
+                role="tablist"
+                aria-label="Слайды на главной"
+              >
+                {sourceSlides.map((slide, idx) => {
+                  const isActive = idx === currentIdx;
+                  return (
+                    <button
+                      key={slide.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      aria-label={slide.title}
+                      title={slide.title}
+                      onClick={() => setActiveIndex(idx)}
+                      className={`h-1.5 rounded-full transition-all duration-300 cursor-pointer ${
+                        isActive
+                          ? 'w-6 bg-[#FACC15]'
+                          : 'w-1.5 bg-white/30 hover:bg-white/60'
+                      }`}
+                    />
+                  );
+                })}
               </div>
-              <span className="text-xs font-mono text-white/60 tabular-nums tracking-wider">
-                {pad2(currentIdx + 1)} / {pad2(safeCategories.length)}
-              </span>
+
+              <div className="flex items-center gap-3 shrink-0">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handlePrev}
+                    aria-label="Предыдущий слайд"
+                    className="w-9 h-9 rounded-lg border border-white/15 bg-[#171918]/90 flex items-center justify-center text-white hover:border-[#FACC15]/60 hover:text-[#FACC15] transition-colors cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleNext}
+                    aria-label="Следующий слайд"
+                    className="w-9 h-9 rounded-lg border border-white/15 bg-[#171918]/90 flex items-center justify-center text-white hover:border-[#FACC15]/60 hover:text-[#FACC15] transition-colors cursor-pointer"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+                <span className="text-xs font-mono text-white/60 tabular-nums tracking-wider">
+                  {pad2(currentIdx + 1)} / {pad2(sourceSlides.length)}
+                </span>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
 

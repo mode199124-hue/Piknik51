@@ -42,11 +42,17 @@ import {
   PlayCircle,
   CheckCircle2,
   Percent,
+  ArrowUp,
+  ArrowDown,
+  Images,
 } from 'lucide-react';
 import {
   Category,
   ContestConfig,
   DEFAULT_STORE_SETTINGS,
+  HeroSlide,
+  HeroSlideActionType,
+  HeroSlideImageLayout,
   Order,
   Product,
   ProductVariant,
@@ -61,6 +67,7 @@ import {
   normalizeStoreSettings,
   pluralizeRu,
 } from '../types/store';
+import { HERO_PRESET_IMAGES, resolveHeroSlideImage } from '../lib/heroSlideAssets';
 import { ResilientImage } from './ResilientImage';
 import { DetailedAnalyticsModal } from './DetailedAnalyticsModal';
 
@@ -80,6 +87,7 @@ interface AdminPanelModalProps {
   onClose: () => void;
   categories: Category[];
   products: Product[];
+  heroSlides?: HeroSlide[];
   orders: Order[];
   settings?: StoreSettings;
   adminToken?: string | null;
@@ -89,7 +97,7 @@ interface AdminPanelModalProps {
   onRefreshVk?: () => Promise<void>;
 }
 
-type AdminTab = 'products' | 'categories' | 'orders' | 'stats' | 'settings';
+type AdminTab = 'products' | 'categories' | 'slides' | 'orders' | 'stats' | 'settings';
 type StatsPreset = 'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom';
 
 interface AdminVkPayload {
@@ -223,6 +231,7 @@ export function AdminPanelModal({
   onClose,
   categories,
   products,
+  heroSlides = [],
   orders,
   settings = DEFAULT_STORE_SETTINGS,
   adminToken,
@@ -265,6 +274,11 @@ export function AdminPanelModal({
   // Category editor state
   const [editingCategory, setEditingCategory] = useState<Partial<Category> | null>(null);
   const [isNewCategory, setIsNewCategory] = useState(false);
+
+  // Hero slide editor state
+  const [editingSlide, setEditingSlide] = useState<Partial<HeroSlide> | null>(null);
+  const [isNewSlide, setIsNewSlide] = useState(false);
+  const [confirmDeleteSlideId, setConfirmDeleteSlideId] = useState<string | null>(null);
 
   // Order total edit state (for weighted products)
   const [editingOrderTotalId, setEditingOrderTotalId] = useState<string | null>(null);
@@ -1206,12 +1220,13 @@ export function AdminPanelModal({
         if (isDetailedStatsOpen) setIsDetailedStatsOpen(false);
         else if (editingProduct) setEditingProduct(null);
         else if (editingCategory) setEditingCategory(null);
+        else if (editingSlide) setEditingSlide(null);
         else onClose();
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [isOpen, isDetailedStatsOpen, editingProduct, editingCategory, onClose]);
+  }, [isOpen, isDetailedStatsOpen, editingProduct, editingCategory, editingSlide, onClose]);
 
   const filteredProducts = useMemo(() => {
     const q = normalizeSearchText(search);
@@ -1326,6 +1341,7 @@ export function AdminPanelModal({
       setAuthenticated(false);
       setEditingProduct(null);
       setEditingCategory(null);
+      setEditingSlide(null);
     }
   };
 
@@ -1609,6 +1625,189 @@ export function AdminPanelModal({
       notify(`Категория «${category.name}» удалена`);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Ошибка удаления');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const sortedHeroSlides = useMemo(
+    () => [...heroSlides].sort((a, b) => a.order - b.order),
+    [heroSlides],
+  );
+
+  const handleSlidePhotoUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file || !editingSlide) return;
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const url = await uploadImageFile(file, adminTokenRef.current);
+      setEditingSlide({ ...editingSlide, image: url });
+      notify('Изображение слайда загружено');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка загрузки');
+    } finally {
+      input.value = '';
+      setSaving(false);
+    }
+  };
+
+  const handleSaveSlide = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingSlide?.title?.trim()) {
+      setErrorMessage('Введите заголовок слайда');
+      return;
+    }
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const payload: Partial<HeroSlide> = {
+        enabled: editingSlide.enabled !== false,
+        order: Number(editingSlide.order) || sortedHeroSlides.length + 1,
+        eyebrow: editingSlide.eyebrow?.trim() || 'Магазин «Пикник»',
+        title: editingSlide.title.trim(),
+        subtitle: editingSlide.subtitle?.trim() || '',
+        location: editingSlide.location?.trim() || '',
+        image: editingSlide.image?.trim() || 'preset:meat',
+        imageLayout: editingSlide.imageLayout === 'poster' ? 'poster' : 'backdrop',
+        actionType: editingSlide.actionType || 'none',
+        actionValue: editingSlide.actionValue?.trim() || '',
+        ctaLabel: editingSlide.ctaLabel?.trim() || '',
+        secondaryLabel: editingSlide.secondaryLabel?.trim() || '',
+      };
+      const url = isNewSlide
+        ? '/api/hero-slides'
+        : `/api/hero-slides/${encodeURIComponent(editingSlide.id || '')}`;
+      const method = isNewSlide ? 'POST' : 'PUT';
+
+      const res = await fetch(url, {
+        method,
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(err.error || 'Не удалось сохранить слайд');
+      }
+      await onRefreshStore();
+      setEditingSlide(null);
+      notify(isNewSlide ? 'Слайд добавлен на главную' : 'Слайд обновлён');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка сохранения слайда');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleSlideEnabled = async (slide: HeroSlide) => {
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch(`/api/hero-slides/${encodeURIComponent(slide.id)}`, {
+        method: 'PUT',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ enabled: !slide.enabled }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) throw new Error('Не удалось обновить слайд');
+      await onRefreshStore();
+      notify(!slide.enabled ? `Слайд «${slide.title}» включён` : `Слайд «${slide.title}» скрыт`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка обновления слайда');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleMoveSlide = async (slideId: string, direction: 'up' | 'down') => {
+    const idx = sortedHeroSlides.findIndex((s) => s.id === slideId);
+    if (idx === -1) return;
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= sortedHeroSlides.length) return;
+    const reordered = [...sortedHeroSlides];
+    const [moved] = reordered.splice(idx, 1);
+    reordered.splice(swapIdx, 0, moved);
+
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch('/api/hero-slides/reorder', {
+        method: 'PUT',
+        credentials: 'include',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ orderedIds: reordered.map((s) => s.id) }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) throw new Error('Не удалось изменить порядок слайдов');
+      await onRefreshStore();
+      notify('Порядок слайдов сохранён');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка сортировки слайдов');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteSlide = async (slide: HeroSlide) => {
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch(`/api/hero-slides/${encodeURIComponent(slide.id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) throw new Error('Не удалось удалить слайд');
+      setConfirmDeleteSlideId(null);
+      await onRefreshStore();
+      notify(`Слайд «${slide.title}» удалён`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка удаления слайда');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSyncCategorySlides = async () => {
+    setSaving(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch('/api/hero-slides/sync-categories', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) throw new Error('Не удалось синхронизировать категории');
+      const data = (await res.json()) as { addedCount?: number };
+      await onRefreshStore();
+      notify(
+        data.addedCount
+          ? `Добавлено слайдов категорий: ${data.addedCount}`
+          : 'Все категории уже есть в слайдах',
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Ошибка синхронизации слайдов');
     } finally {
       setSaving(false);
     }
@@ -2080,6 +2279,18 @@ export function AdminPanelModal({
                 >
                   <FolderOpen className="w-4 h-4" />
                   <span>Категории ({categories.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('slides')}
+                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    tab === 'slides'
+                      ? 'border-[#FACC15] text-[#FACC15]'
+                      : 'border-transparent text-white/65 hover:text-white'
+                  }`}
+                >
+                  <Images className="w-4 h-4" />
+                  <span>Слайды ({heroSlides.length})</span>
                 </button>
                 <button
                   type="button"
@@ -2648,7 +2859,15 @@ export function AdminPanelModal({
                 <div className="space-y-4">
                   <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3">
                     <p className="text-sm text-white/65">
-                      Каждая категория отображается слайдом на главной странице и вкладкой в каталоге.
+                      Категории отображаются вкладками в каталоге. Слайдами верхнего баннера можно управлять во вкладке{' '}
+                      <button
+                        type="button"
+                        onClick={() => setTab('slides')}
+                        className="text-[#FACC15] underline underline-offset-4 hover:text-[#EAB308] cursor-pointer"
+                      >
+                        «Слайды»
+                      </button>
+                      .
                     </p>
                     <button
                       type="button"
@@ -2718,6 +2937,218 @@ export function AdminPanelModal({
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {tab === 'slides' && (
+                <div className="space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3">
+                    <div>
+                      <h3 className="font-display text-lg font-bold text-white">
+                        Управление слайдами на главной странице
+                      </h3>
+                      <p className="text-xs sm:text-sm text-white/65 mt-0.5">
+                        Добавляйте объявления, вакансии и акции, меняйте порядок показа, загружайте картинки или временно скрывайте слайды.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleSyncCategorySlides()}
+                        className="inline-flex items-center justify-center gap-2 px-3.5 h-10 rounded-lg border border-white/15 bg-[#171918] text-xs font-medium text-white/85 hover:border-[#FACC15]/60 hover:text-[#FACC15] disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Подтянуть категории</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsNewSlide(true);
+                          setEditingSlide({
+                            enabled: true,
+                            order: sortedHeroSlides.length + 1,
+                            eyebrow: 'Магазин «Пикник» · Новинка',
+                            title: '',
+                            subtitle: '',
+                            location: 'г. Кандалакша, ул. Советская, д. 5',
+                            image: 'preset:meat',
+                            imageLayout: 'poster',
+                            actionType: 'none',
+                            actionValue: '',
+                            ctaLabel: '',
+                          });
+                        }}
+                        className="inline-flex items-center justify-center gap-2 px-4 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] cursor-pointer whitespace-nowrap"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>Добавить слайд</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {sortedHeroSlides.length === 0 ? (
+                    <div className="rounded-xl border border-white/10 bg-[#171918] p-8 text-center text-sm text-white/60">
+                      Слайдов пока нет. Нажмите «Добавить слайд» или «Подтянуть категории».
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {sortedHeroSlides.map((slide, idx) => {
+                        const actionSummary =
+                          slide.actionType === 'phone'
+                            ? `Звонок: ${slide.actionValue || settings.phone}`
+                            : slide.actionType === 'url'
+                              ? `Ссылка: ${slide.actionValue}`
+                              : slide.actionType === 'category'
+                                ? `Категория: ${
+                                    categories.find((c) => c.id === slide.actionValue)?.name ||
+                                    slide.actionValue
+                                  }`
+                                : 'Без кнопки';
+                        return (
+                          <div
+                            key={slide.id}
+                            className={`border rounded-xl p-4 flex flex-col sm:flex-row gap-4 bg-[#171918] ${
+                              slide.enabled ? 'border-white/10' : 'border-white/5 opacity-65'
+                            }`}
+                          >
+                            <div className="w-full sm:w-32 h-32 rounded-lg overflow-hidden bg-[#0C0D0D] shrink-0 border border-white/10">
+                              <ResilientImage
+                                src={resolveHeroSlideImage(slide.image, slide.title)}
+                                alt={slide.title}
+                                className="w-full h-full object-cover"
+                              />
+                            </div>
+
+                            <div className="flex-1 min-w-0 flex flex-col justify-between gap-2.5">
+                              <div>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                    <span className="text-xs font-mono font-bold text-[#FACC15] tabular-nums">
+                                      #{idx + 1}
+                                    </span>
+                                    <span
+                                      className={`px-2 py-0.5 rounded text-[11px] font-medium border ${
+                                        slide.enabled
+                                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                          : 'bg-white/5 text-white/55 border-white/15'
+                                      }`}
+                                    >
+                                      {slide.enabled ? 'Показывается' : 'Скрыт'}
+                                    </span>
+                                    <span className="text-[11px] text-white/55 truncate">
+                                      {slide.imageLayout === 'poster'
+                                        ? 'Постер справа'
+                                        : 'Фото на фоне'}
+                                    </span>
+                                  </div>
+                                  <span className="text-[11px] text-white/55 truncate max-w-full">
+                                    {actionSummary}
+                                  </span>
+                                </div>
+
+                                <div className="text-xs text-[#FACC15]/90 font-medium mt-1 truncate">
+                                  {slide.eyebrow}
+                                </div>
+                                <h4 className="font-display text-base font-bold text-white mt-0.5">
+                                  {slide.title}
+                                </h4>
+                                {slide.subtitle && (
+                                  <p className="text-xs text-white/65 mt-1 line-clamp-2 whitespace-pre-line">
+                                    {slide.subtitle}
+                                  </p>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={saving || idx === 0}
+                                    onClick={() => void handleMoveSlide(slide.id, 'up')}
+                                    aria-label="Переместить выше"
+                                    title="Переместить выше"
+                                    className="w-8 h-8 rounded-lg border border-white/15 bg-[#0C0D0D] flex items-center justify-center text-white/80 hover:border-[#FACC15] hover:text-[#FACC15] disabled:opacity-35 cursor-pointer"
+                                  >
+                                    <ArrowUp className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={saving || idx === sortedHeroSlides.length - 1}
+                                    onClick={() => void handleMoveSlide(slide.id, 'down')}
+                                    aria-label="Переместить ниже"
+                                    title="Переместить ниже"
+                                    className="w-8 h-8 rounded-lg border border-white/15 bg-[#0C0D0D] flex items-center justify-center text-white/80 hover:border-[#FACC15] hover:text-[#FACC15] disabled:opacity-35 cursor-pointer"
+                                  >
+                                    <ArrowDown className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => void handleToggleSlideEnabled(slide)}
+                                    className="inline-flex items-center gap-1.5 px-3 h-8 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white hover:border-[#FACC15] hover:text-[#FACC15] cursor-pointer"
+                                  >
+                                    {slide.enabled ? (
+                                      <>
+                                        <EyeOff className="w-3.5 h-3.5" />
+                                        <span>Скрыть</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Eye className="w-3.5 h-3.5" />
+                                        <span>Включить</span>
+                                      </>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setIsNewSlide(false);
+                                      setConfirmDeleteSlideId(null);
+                                      setEditingSlide({ ...slide });
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-3 h-8 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white hover:border-[#FACC15] hover:text-[#FACC15] cursor-pointer"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                    <span>Изменить</span>
+                                  </button>
+                                </div>
+
+                                {confirmDeleteSlideId === slide.id ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={saving}
+                                      onClick={() => void handleDeleteSlide(slide)}
+                                      className="px-2.5 h-8 rounded-lg bg-red-500 text-white text-xs font-semibold hover:bg-red-600 cursor-pointer"
+                                    >
+                                      Удалить точно
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteSlideId(null)}
+                                      className="px-2.5 h-8 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs text-white/75 hover:text-white cursor-pointer"
+                                    >
+                                      Отмена
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteSlideId(slide.id)}
+                                    className="inline-flex items-center gap-1.5 px-3 h-8 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-red-400 hover:bg-red-500/15 hover:border-red-400/50 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Удалить</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -4211,7 +4642,7 @@ export function AdminPanelModal({
                             Уведомления в Telegram, MAX и ВКонтакте
                           </h3>
                           <p className="text-xs sm:text-sm text-white/60 mt-1">
-                            В Telegram — оповещения с кнопками управления. В MAX и ВКонтакте — только простые уведомления о заказах, отменах и напоминаниях.
+                            В Telegram и личных сообщениях ВКонтакте — карточки заказов с кнопками смены статуса. В рабочих беседах ВК и MAX — текстовые уведомления о заказах, отменах и напоминаниях.
                           </p>
                         </div>
 
@@ -4554,14 +4985,14 @@ export function AdminPanelModal({
                           </div>
                         </div>
 
-                        {/* VK Community Notifications (notification-only) */}
+                        {/* VK Community Notifications + Interactive DM Controls */}
                         <div className="pt-2 border-t border-white/10 space-y-2.5">
                           <div>
                             <h4 className="font-display text-base font-bold text-white">
-                              ВКонтакте (опционально, только уведомления)
+                              ВКонтакте — уведомления и управление заказами в ЛС
                             </h4>
                             <p className="text-xs text-white/60 mt-0.5">
-                              Заказы, отмены и напоминания придут вам в личные сообщения или рабочую беседу от имени вашей группы ВК.
+                              В личные сообщения приходят карточки заказов с кнопками смены статуса; в рабочую беседу, при отменах и напоминаниях — обычные текстовые уведомления.
                             </p>
                           </div>
 
@@ -4808,7 +5239,7 @@ export function AdminPanelModal({
                               </p>
                             )}
                             <p className="text-[11px] text-white/55 leading-relaxed">
-                              Для личных сообщений: включите в группе Управление → Сообщения и создайте ключ с галочкой «Доступ к сообщениям сообщества». Для рабочей беседы: нажмите в группе «+ Добавить в чат», в настройках этой беседы назначьте группу <span className="text-white/80">администратором беседы</span> и напишите туда с @упоминанием группы, затем нажмите «Найти ID из сообщений группе» (не берите номер <span className="font-mono">c...</span> из ссылки браузера — у бота свой ID вида <span className="font-mono">2000000001</span>).
+                              Для личных сообщений с кнопками управления: включите в группе <span className="text-white/80">Управление → Сообщения</span>, создайте ключ с правами <span className="font-mono text-white/85">messages</span> и <span className="font-mono text-white/85">manage</span>, а в разделе <span className="text-white/80">Работа с API → Long Poll API</span> включите Long Poll версии <span className="font-mono text-white/85">5.199</span> и отметьте событие <span className="font-mono text-white/85">message_event</span>. Для рабочей беседы (уведомления без кнопок): нажмите «+ Добавить в чат», назначьте группу администратором беседы, напишите туда с @упоминанием группы и нажмите «Найти ID из сообщений группе» (ID вида <span className="font-mono">2000000001</span>).
                             </p>
                           </div>
                         </div>
@@ -6560,6 +6991,284 @@ export function AdminPanelModal({
               <button
                 type="button"
                 onClick={() => setEditingCategory(null)}
+                className="px-4 h-10 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm font-medium text-white/75 hover:text-white cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-5 h-10 rounded-lg bg-[#FACC15] text-[#0C0D0D] text-sm font-semibold hover:bg-[#EAB308] disabled:opacity-50 cursor-pointer"
+              >
+                {saving ? 'Сохранение...' : 'Сохранить'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Hero Slide Edit Modal */}
+      {editingSlide && (
+        <div className="fixed inset-0 z-[70] bg-black/75 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveSlide}
+            className="bg-[#171918] border border-white/15 rounded-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-6 space-y-4 text-white"
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <h3 className="font-display text-xl font-bold text-white">
+                {isNewSlide ? 'Новый слайд на главной' : 'Редактировать слайд'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingSlide(null)}
+                className="p-1.5 text-white/55 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
+              <div className="w-28 h-28 rounded-xl overflow-hidden bg-[#0C0D0D] border border-white/10 shrink-0">
+                <ResilientImage
+                  src={resolveHeroSlideImage(editingSlide.image, editingSlide.title)}
+                  alt="Превью слайда"
+                  className="w-full h-full object-cover"
+                />
+              </div>
+              <div className="flex-1 w-full space-y-2">
+                <div className="flex flex-wrap gap-2">
+                  <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs font-medium text-white hover:border-[#FACC15] hover:text-[#FACC15] cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Загрузить картинку</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      onChange={handleSlidePhotoUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  <select
+                    value={
+                      HERO_PRESET_IMAGES.some((p) => p.key === editingSlide.image)
+                        ? editingSlide.image
+                        : ''
+                    }
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        setEditingSlide({ ...editingSlide, image: e.target.value });
+                      }
+                    }}
+                    aria-label="Готовый фон слайда"
+                    className="h-9 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs text-white focus:outline-none focus:border-[#FACC15]"
+                  >
+                    <option value="">Выбрать готовый фон...</option>
+                    {HERO_PRESET_IMAGES.map((preset) => (
+                      <option key={preset.key} value={preset.key}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <input
+                  type="text"
+                  value={editingSlide.image || ''}
+                  onChange={(e) => setEditingSlide({ ...editingSlide, image: e.target.value })}
+                  placeholder="Путь к фото, preset:... или https://..."
+                  className="w-full h-9 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-xs text-white focus:outline-none focus:border-[#FACC15]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-white/70 mb-1">
+                  Оформление картинки
+                </label>
+                <select
+                  value={editingSlide.imageLayout || 'backdrop'}
+                  onChange={(e) =>
+                    setEditingSlide({
+                      ...editingSlide,
+                      imageLayout: e.target.value as HeroSlideImageLayout,
+                    })
+                  }
+                  className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                >
+                  <option value="backdrop">Во весь фон слайда (фото)</option>
+                  <option value="poster">Карточка справа без обрезки (афиша / баннер)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-white/70 mb-1">
+                  Порядок показа
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  value={editingSlide.order ?? 1}
+                  onChange={(e) =>
+                    setEditingSlide({ ...editingSlide, order: Number(e.target.value) })
+                  }
+                  className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white tabular-nums focus:outline-none focus:border-[#FACC15]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-white/70 mb-1">
+                  Верхняя подпись (рубрика)
+                </label>
+                <input
+                  type="text"
+                  value={editingSlide.eyebrow || ''}
+                  onChange={(e) => setEditingSlide({ ...editingSlide, eyebrow: e.target.value })}
+                  placeholder="Например: Кафе «Пикник» · Вакансия"
+                  className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-white/70 mb-1">
+                  Адрес / город (необязательно)
+                </label>
+                <input
+                  type="text"
+                  value={editingSlide.location || ''}
+                  onChange={(e) => setEditingSlide({ ...editingSlide, location: e.target.value })}
+                  placeholder="г. Кандалакша, ул. Советская, д. 5"
+                  className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-white/70 mb-1">
+                Заголовок слайда
+              </label>
+              <input
+                type="text"
+                required
+                value={editingSlide.title || ''}
+                onChange={(e) => setEditingSlide({ ...editingSlide, title: e.target.value })}
+                placeholder="Например: Требуется сотрудник в кафе"
+                className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-white/70 mb-1">
+                Текст описания (переносы строк сохраняются)
+              </label>
+              <textarea
+                rows={5}
+                value={editingSlide.subtitle || ''}
+                onChange={(e) => setEditingSlide({ ...editingSlide, subtitle: e.target.value })}
+                placeholder="Подробности акции, вакансии или категории..."
+                className="w-full p-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-white/70 mb-1">
+                  Действие кнопки
+                </label>
+                <select
+                  value={editingSlide.actionType || 'none'}
+                  onChange={(e) => {
+                    const nextType = e.target.value as HeroSlideActionType;
+                    setEditingSlide({
+                      ...editingSlide,
+                      actionType: nextType,
+                      actionValue:
+                        nextType === 'category' && !categories.some((c) => c.id === editingSlide.actionValue)
+                          ? categories[0]?.id || ''
+                          : nextType === 'phone' && !editingSlide.actionValue
+                            ? settings.phone || '+79110634785'
+                            : editingSlide.actionValue || '',
+                    });
+                  }}
+                  className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                >
+                  <option value="category">Открыть категорию</option>
+                  <option value="phone">Позвонить по телефону</option>
+                  <option value="url">Перейти по ссылке</option>
+                  <option value="none">Без кнопки</option>
+                </select>
+              </div>
+
+              {editingSlide.actionType === 'category' && (
+                <div>
+                  <label className="block text-xs font-medium text-white/70 mb-1">
+                    Категория каталога
+                  </label>
+                  <select
+                    value={editingSlide.actionValue || categories[0]?.id || ''}
+                    onChange={(e) =>
+                      setEditingSlide({ ...editingSlide, actionValue: e.target.value })
+                    }
+                    className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                  >
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {(editingSlide.actionType === 'url' || editingSlide.actionType === 'phone') && (
+                <div>
+                  <label className="block text-xs font-medium text-white/70 mb-1">
+                    {editingSlide.actionType === 'phone' ? 'Номер телефона' : 'Ссылка (URL)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={editingSlide.actionValue || ''}
+                    onChange={(e) =>
+                      setEditingSlide({ ...editingSlide, actionValue: e.target.value })
+                    }
+                    placeholder={
+                      editingSlide.actionType === 'phone' ? '+79110634785' : 'https://edaknd.ru'
+                    }
+                    className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                  />
+                </div>
+              )}
+
+              {editingSlide.actionType !== 'none' && (
+                <div>
+                  <label className="block text-xs font-medium text-white/70 mb-1">
+                    Текст на кнопке
+                  </label>
+                  <input
+                    type="text"
+                    value={editingSlide.ctaLabel || ''}
+                    onChange={(e) =>
+                      setEditingSlide({ ...editingSlide, ctaLabel: e.target.value })
+                    }
+                    placeholder="Например: Позвонить"
+                    className="w-full h-10 px-3 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm text-white focus:outline-none focus:border-[#FACC15]"
+                  />
+                </div>
+              )}
+            </div>
+
+            <label className="flex items-center gap-2.5 text-sm text-white/85 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={editingSlide.enabled !== false}
+                onChange={(e) => setEditingSlide({ ...editingSlide, enabled: e.target.checked })}
+                className="w-4 h-4 accent-[#FACC15] cursor-pointer"
+              />
+              <span>Показывать этот слайд на главной странице</span>
+            </label>
+
+            <div className="pt-3 border-t border-white/10 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setEditingSlide(null)}
                 className="px-4 h-10 rounded-lg border border-white/15 bg-[#0C0D0D] text-sm font-medium text-white/75 hover:text-white cursor-pointer"
               >
                 Отмена

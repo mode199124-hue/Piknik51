@@ -10,5 +10,6 @@ data/store.json
 data/analytics.json
 data/customers.json
 data/auth.json
+data/*.db*
 public/uploads/*
 !public/uploads/.gitkeep

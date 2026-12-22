@@ -4,6 +4,7 @@ import {
   Category,
   ContestConfig,
   DEFAULT_STORE_SETTINGS,
+  HeroSlide,
   Order,
   Product,
   ProductVariant,
@@ -59,6 +60,7 @@ function isAdminLocation(): boolean {
 export default function App() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
+  const [heroSlides, setHeroSlides] = useState<HeroSlide[]>([]);
   const [settings, setSettings] = useState<StoreSettings>(DEFAULT_STORE_SETTINGS);
   const [contest, setContest] = useState<ContestConfig | null>(null);
   const [vkFeed, setVkFeed] = useState<VkFeedResponse | null>(null);
@@ -201,6 +203,7 @@ export default function App() {
       const data = (await res.json()) as {
         categories: Category[];
         products: Product[];
+        heroSlides?: HeroSlide[];
         settings?: StoreSettings;
         contest?: ContestConfig;
       };
@@ -208,6 +211,7 @@ export default function App() {
       const nextProducts = data.products || [];
       setCategories(nextCategories);
       setProducts(nextProducts);
+      setHeroSlides(Array.isArray(data.heroSlides) ? data.heroSlides : []);
       if (data.settings) {
         setSettings(normalizeStoreSettings(data.settings));
       }
@@ -717,6 +721,7 @@ export default function App() {
           <HeroCategorySlider
             categories={categories}
             products={products}
+            slides={heroSlides}
             settings={settings}
             isPwaInstalled={isAppMode}
             onSelectCategory={handleCategoryChange}
@@ -866,6 +871,7 @@ export default function App() {
         }}
         categories={categories}
         products={products}
+        heroSlides={heroSlides}
         orders={adminOrders}
         settings={settings}
         adminToken={adminToken}
