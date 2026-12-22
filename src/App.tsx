@@ -563,23 +563,19 @@ export default function App() {
             setMyOrders((prev) => prev.map((o) => (o.id === orderId ? data.order! : o)));
             return;
           }
+        } else {
+          return;
         }
       }
       setMyOrders((prev) =>
         prev.map((o) =>
-          o.id === orderId
+          o.id === orderId && o.status === 'Отменён'
             ? { ...o, trackingFinished: true, trackingFinishedAt: new Date().toISOString() }
             : o,
         ),
       );
     } catch {
-      setMyOrders((prev) =>
-        prev.map((o) =>
-          o.id === orderId
-            ? { ...o, trackingFinished: true, trackingFinishedAt: new Date().toISOString() }
-            : o,
-        ),
-      );
+      // Keep current tracking state on network failure
     } finally {
       setFinishingOrderId(null);
     }

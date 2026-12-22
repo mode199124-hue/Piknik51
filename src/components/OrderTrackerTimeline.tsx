@@ -72,6 +72,9 @@ export function OrderTrackerTimeline({
   const canCustomerCancel = Boolean(
     onCancelOrder && !order.trackingFinished && !isCancelled && !isCompleted,
   );
+  const canDismissCancelled = Boolean(
+    onFinishTracking && !order.trackingFinished && isCancelled,
+  );
 
   const steps = [
     { label: 'Оформлен', icon: Clock },
@@ -206,20 +209,16 @@ export function OrderTrackerTimeline({
         </div>
       )}
 
-      {!confirmingCancel && (onFinishTracking || canCustomerCancel) && !order.trackingFinished && (
-        <div className={`grid gap-2 ${onFinishTracking && canCustomerCancel ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
-          {onFinishTracking && (
+      {!confirmingCancel && (canDismissCancelled || canCustomerCancel) && !order.trackingFinished && (
+        <div className="grid grid-cols-1 gap-2">
+          {canDismissCancelled && (
             <button
               type="button"
               disabled={finishing || cancelling}
-              onClick={() => onFinishTracking(order.id)}
-              className={`w-full h-9 px-3 rounded-lg border text-xs font-semibold disabled:opacity-50 transition-colors cursor-pointer ${
-                isCancelled
-                  ? 'border-red-500/40 bg-red-500/15 text-red-300 hover:bg-red-500 hover:text-white hover:border-red-500'
-                  : 'border-white/15 bg-[#171918] text-white/85 hover:text-[#0C0D0D] hover:bg-[#FACC15] hover:border-[#FACC15]'
-              }`}
+              onClick={() => onFinishTracking?.(order.id)}
+              className="w-full h-9 px-3 rounded-lg border border-red-500/40 bg-red-500/15 text-xs font-semibold text-red-300 hover:bg-red-500 hover:text-white hover:border-red-500 disabled:opacity-50 transition-colors cursor-pointer"
             >
-              {finishing ? 'Завершение...' : isCancelled ? 'Понятно' : 'Завершить отслеживание'}
+              {finishing ? 'Скрытие...' : 'Понятно'}
             </button>
           )}
           {canCustomerCancel && (

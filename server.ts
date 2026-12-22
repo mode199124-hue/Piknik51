@@ -7377,29 +7377,22 @@ async function startServer() {
       res.status(403).json({ error: 'Нет доступа к отслеживанию этого заказа' });
       return;
     }
-    const nowIso = new Date().toISOString();
-    const prevStatus = db.orders[idx].status;
-    if (db.orders[idx].status !== 'Отменён') {
-      if (db.orders[idx].status !== 'Выполнен') {
-        db.orders[idx].status = 'Завершён';
-      }
-      db.orders[idx].statusUpdatedAt = nowIso;
-      db.orders[idx].completedByCustomer = true;
+    const currentStatus = db.orders[idx].status;
+    if (
+      currentStatus !== 'Отменён' &&
+      currentStatus !== 'Выполнен' &&
+      currentStatus !== 'Завершён'
+    ) {
+      res.status(400).json({
+        error: 'Активный заказ нельзя завершить вручную — его можно только отменить.',
+      });
+      return;
     }
+    const nowIso = new Date().toISOString();
     db.orders[idx].trackingFinished = true;
     db.orders[idx].trackingFinishedAt = nowIso;
     saveStore(db);
     broadcastOrderUpdate(db.orders[idx].id);
-    await Promise.allSettled([
-      syncTelegramOrderMessages(db.orders[idx]),
-      syncVkOrderMessages(db.orders[idx]),
-    ]);
-    if (
-      prevStatus !== db.orders[idx].status &&
-      (db.orders[idx].status === 'Выполнен' || db.orders[idx].status === 'Завершён')
-    ) {
-      void notifyCustomerOrderStatusChange(db.orders[idx]);
-    }
     res.json({ ok: true, order: sanitizePublicOrder(db.orders[idx]) });
   });
 
